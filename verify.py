@@ -248,7 +248,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
         check("max daily volume cap blocks order", False)
     except TradeError as exc:
         check("max daily volume cap blocks order", "volume cap" in str(exc), str(exc))
-    engine.set_limit("max_vol", D("2000"))
+    engine.set_limit("max_vol", D("5000"))
 
     notes.clear()
     job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2)
