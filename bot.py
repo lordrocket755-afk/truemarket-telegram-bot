@@ -85,8 +85,10 @@ def main_menu() -> InlineKeyboardMarkup:
          InlineKeyboardButton("📊 Volume", callback_data="volume")],
         [InlineKeyboardButton("📈 Stats", callback_data="stats"),
          InlineKeyboardButton("⚙️ Limits", callback_data="limits")],
+        [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
+         InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")],
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
-         InlineKeyboardButton("🛑 STOP", callback_data="stop")],
+         InlineKeyboardButton("🛑 STOP ALL (kill switch)", callback_data="stop")],
     ])
 
 
@@ -118,6 +120,84 @@ def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton("⬅️ Markets", callback_data="m:all"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
+
+
+AUTO_MARKETS = ["NVDAC", "TSLAC", "AMZNC", "AAPLC", "GOOGLC", "MSTRC", "METAC", "PLTRC", "SPCXC", "MUC",
+                "NVDA", "TSLA", "MSFTC", "AMDC", "HOODC", "QQQ", "SPY", "MSTR", "SNDKC", "ANTC"]
+AUTO_SIZES = [D(5), D(10), D(15), D(20), D(25)]
+AUTO_DELAYS = [(30, "30s"), (60, "1 min"), (120, "2 min"), (300, "5 min")]
+
+
+def auto_running_rows(engine: Engine) -> list[list[InlineKeyboardButton]]:
+    rows = []
+    for j in engine.auto_status():
+        rows.append([InlineKeyboardButton(f"🛑 Stop {j['symbol']} auto", callback_data=f"axs:{j['symbol']}")])
+    return rows
+
+
+def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for sym in AUTO_MARKETS:
+        row.append(InlineKeyboardButton(sym, callback_data=f"am:{sym}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows += auto_running_rows(engine)
+    rows.append([InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def auto_size_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
+    lim = engine.limits()["max_order"]
+    sizes = [a for a in AUTO_SIZES if a <= lim] or [lim]
+    rows = [[InlineKeyboardButton(f"${fmt(a)}", callback_data=f"as:{sym}:{fmt(a)}") for a in sizes]]
+    rows.append([InlineKeyboardButton("⬅️ Markets", callback_data="auto"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def auto_delay_keyboard(sym: str, amt: str) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(label, callback_data=f"ad:{sym}:{amt}:{sec}") for sec, label in AUTO_DELAYS[:2]],
+            [InlineKeyboardButton(label, callback_data=f"ad:{sym}:{amt}:{sec}") for sec, label in AUTO_DELAYS[2:]]]
+    rows.append([InlineKeyboardButton("⬅️ Size", callback_data=f"am:{sym}"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def auto_confirm_keyboard(sym: str, amt: str, delay: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Start Auto Trade", callback_data=f"ag:{sym}:{amt}:{delay}")],
+        [InlineKeyboardButton("⬅️ Delay", callback_data=f"as:{sym}:{amt}"),
+         InlineKeyboardButton("❌ Cancel", callback_data="menu")],
+    ])
+
+
+def auto_running_keyboard(engine: Engine) -> InlineKeyboardMarkup:
+    rows = auto_running_rows(engine)
+    rows.append([InlineKeyboardButton("🤖 Start another", callback_data="auto"),
+                 InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")])
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def delay_label(sec) -> str:
+    sec = int(float(sec))
+    return f"{sec}s" if sec < 60 else (f"{sec // 60} min" if sec % 60 == 0 else f"{sec // 60}m {sec % 60}s")
+
+
+def auto_menu_text(engine: Engine) -> str:
+    text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}\n\n"
+            "The bot trades by itself: limit <b>buy at the live ask</b> → hold for the delay → "
+            "limit <b>sell at the live bid</b> → repeat until you tap 🛑 Stop Auto.\n\n"
+            "<b>Step 1/3:</b> pick a market 👇")
+    jobs = engine.auto_status()
+    if jobs:
+        text += "\n\n" + auto_status_text(engine)
+    text += "\n\nOr type: <code>/auto TSLAC 10 120</code> (symbol, USD per trade, delay seconds)"
+    return text
 
 
 # ---------------- formatting ----------------
@@ -171,8 +251,11 @@ HELP = """<b>True Markets Arena trading bot</b>
 /balance · /positions · /volume · /stats
 
 <b>Automation</b>
-/auto start &lt;symbol&gt; &lt;usd&gt; [delay_sec=120] [max_cycles=0]
+🤖 Tap <b>Auto Trade</b> below to start with buttons
+/auto – open the Auto Trade picker
+/auto &lt;symbol&gt; &lt;usd&gt; [delay_sec=120] [max_cycles=0] – start directly
 /auto stop [symbol|all] · /auto status
+🛑 Stop Auto – stops loops (a held position is sold first)
 /stop – emergency kill switch (stops loops, cancels all orders)
 
 <b>Safety</b>
@@ -443,7 +526,7 @@ async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     if len(context.args) < 2:
-        await reply(update, "Usage: /buy <symbol> <usd> [price]")
+        await reply(update, "Usage: /buy &lt;symbol&gt; &lt;usd&gt; [price]")
         return
     try:
         price = to_dec(context.args[2], "price") if len(context.args) > 2 else None
@@ -457,7 +540,7 @@ async def cmd_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     if len(context.args) < 2:
-        await reply(update, "Usage: /sell <symbol> <qty|all> [price]")
+        await reply(update, "Usage: /sell &lt;symbol&gt; &lt;qty|all&gt; [price]")
         return
     try:
         price = to_dec(context.args[2], "price") if len(context.args) > 2 else None
@@ -471,7 +554,7 @@ async def cmd_msell(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     if len(context.args) < 2:
-        await reply(update, "Usage: /msell <symbol> <qty|all>")
+        await reply(update, "Usage: /msell &lt;symbol&gt; &lt;qty|all&gt;")
         return
     try:
         o = await E(context).sell(context.args[0], context.args[1], None, market=True)
@@ -493,7 +576,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     if not context.args:
-        await reply(update, "Usage: /cancel <id|all>")
+        await reply(update, "Usage: /cancel &lt;id|all&gt;")
         return
     try:
         if context.args[0].lower() == "all":
@@ -530,32 +613,54 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, await stats_text(E(context)), main_menu())
 
 
+async def start_auto_and_reply(update: Update, engine: Engine, sym: str, amount: Decimal, delay: float,
+                              max_cycles: int = 0):
+    job = await engine.auto_start(sym, amount, delay, max_cycles, update.effective_chat.id)
+    await reply(update, f"🤖 <b>Auto Trade started: {esc(job.symbol)}</b> · {mode_tag(engine)}\n"
+                        f"{usd(job.usd_per_trade)} per trade · delay {delay_label(job.delay_sec)} · "
+                        f"max cycles {job.max_cycles or '∞'}\n"
+                        "Each cycle: limit buy at live ask → hold → limit sell at live bid.\n"
+                        "You'll get an update after every buy and every completed cycle.\n\n"
+                        "Tap 🛑 Stop Auto to stop.",
+                auto_running_keyboard(engine))
+
+
+def parse_delay(raw: str) -> float:
+    raw = raw.strip().lower()
+    if raw.endswith("m"):
+        return float(raw[:-1]) * 60
+    if raw.endswith("s"):
+        return float(raw[:-1])
+    return float(raw)
+
+
 async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     engine = E(context)
-    args = context.args or []
-    sub = args[0].lower() if args else "status"
+    args = list(context.args or [])
+    sub = args[0].lower() if args else ""
     try:
-        if sub == "start":
-            if len(args) < 3:
-                await reply(update, "Usage: /auto start <symbol> <usd_per_trade> [delay_sec=120] [max_cycles=0]")
-                return
-            delay = float(args[3]) if len(args) > 3 else 120.0
-            max_cycles = int(args[4]) if len(args) > 4 else 0
-            job = await engine.auto_start(args[1], to_dec(args[2], "usd_per_trade"), delay, max_cycles,
-                                          update.effective_chat.id)
-            await reply(update, f"🤖 Auto started for <b>{esc(job.symbol)}</b>: {usd(job.usd_per_trade)}/trade, "
-                                f"delay {int(job.delay_sec)}s, max cycles {job.max_cycles or '∞'} · {mode_tag(engine)}",
-                        main_menu())
+        if not args:
+            await reply(update, auto_menu_text(engine), auto_market_keyboard(engine))
         elif sub == "stop":
             stopped = await engine.auto_stop(args[1] if len(args) > 1 else "all")
-            await reply(update, ("Stopped: " + ", ".join(stopped)) if stopped else "No matching auto loop running.",
-                        main_menu())
+            await reply(update, (("🛑 Stopped: " + ", ".join(stopped)) if stopped else "No matching auto loop running.")
+                        + "\n" + auto_status_text(engine), auto_running_keyboard(engine))
+        elif sub == "status":
+            await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
         else:
-            await reply(update, auto_status_text(engine), main_menu())
+            if sub == "start":
+                args = args[1:]
+            if len(args) < 2:
+                await reply(update, auto_menu_text(engine) + "\n\nUsage: /auto &lt;symbol&gt; &lt;usd&gt; [delay_sec] [max_cycles]",
+                            auto_market_keyboard(engine))
+                return
+            delay = parse_delay(args[2]) if len(args) > 2 else 120.0
+            max_cycles = int(args[3]) if len(args) > 3 else 0
+            await start_auto_and_reply(update, engine, args[0], to_dec(args[1], "usd_per_trade"), delay, max_cycles)
     except (TradeError, TMError, ValueError) as exc:
-        await reply(update, "❌ " + esc(exc))
+        await reply(update, "❌ " + esc(exc), auto_market_keyboard(engine))
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -618,7 +723,7 @@ async def cmd_setlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     if len(context.args) < 2:
-        await reply(update, "Usage: /setlimit <max_order|max_vol|max_loss> <usd>")
+        await reply(update, "Usage: /setlimit &lt;max_order|max_vol|max_loss&gt; &lt;usd&gt;")
         return
     try:
         E(context).set_limit(context.args[0].lower(), to_dec(context.args[1], "usd"))
@@ -635,6 +740,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await q.answer()
     engine = E(context)
+    if update.effective_chat:
+        context.application.bot_data["store"].set_setting("notify_chat_id", str(update.effective_chat.id))
     store: Store = context.application.bot_data["store"]
     data = q.data or ""
     try:
@@ -665,8 +772,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, order_result(o, engine), symbol_keyboard(sym, engine))
         elif data.startswith("au:"):
             sym = data.split(":")[1]
-            await reply(update, f"Start automation with:\n<code>/auto start {esc(sym)} 10 120</code>\n"
-                                "(symbol, USD per trade, delay seconds, optional max cycles)", symbol_keyboard(sym, engine))
+            await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · {mode_tag(engine)}\n\n"
+                                "<b>Step 2/3:</b> pick the USD size per trade 👇", auto_size_keyboard(sym, engine))
         elif data == "orders":
             await reply(update, await orders_text(engine), main_menu())
         elif data == "balance":
@@ -680,7 +787,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "limits":
             await reply(update, limits_text(engine), main_menu())
         elif data == "autostatus":
-            await reply(update, auto_status_text(engine), main_menu())
+            await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
+        elif data == "auto":
+            await reply(update, auto_menu_text(engine), auto_market_keyboard(engine))
+        elif data.startswith("am:"):
+            sym = data[3:].upper()
+            await engine.arena_asset(sym)
+            await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · {mode_tag(engine)}\n\n"
+                                "<b>Step 2/3:</b> pick the USD size per trade 👇", auto_size_keyboard(sym, engine))
+        elif data.startswith("as:"):
+            _, sym, amt = data.split(":")
+            await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · ${esc(amt)} per trade\n\n"
+                                "<b>Step 3/3:</b> pick how long to hold between buy and sell 👇",
+                        auto_delay_keyboard(sym, amt))
+        elif data.startswith("ad:"):
+            _, sym, amt, delay = data.split(":")
+            await reply(update, f"<b>🤖 Confirm Auto Trade</b> · {mode_tag(engine)}\n\n"
+                                f"Market: <b>{esc(sym)}</b>\nSize: <b>${esc(amt)}</b> per trade\n"
+                                f"Hold: <b>{delay_label(delay)}</b> between buy and sell\n"
+                                f"Cycles: until you stop\n\n"
+                                "Each cycle: limit buy at the live ask → hold → limit sell at the live bid.\n"
+                                + ("⚠️ LIVE: this uses real funds.\n" if not engine.is_dry else "")
+                                + "\nTap ▶️ Start Auto Trade to begin.",
+                        auto_confirm_keyboard(sym, amt, delay))
+        elif data.startswith("ag:"):
+            _, sym, amt, delay = data.split(":")
+            await start_auto_and_reply(update, engine, sym, D(amt), float(delay), 0)
+        elif data == "autostop" or data.startswith("axs:"):
+            target = data.split(":", 1)[1] if data.startswith("axs:") else "all"
+            if not engine.auto_status():
+                await reply(update, "No auto loop is running.\n\n" + auto_status_text(engine), auto_market_keyboard(engine))
+            else:
+                await reply(update, "🛑 Stopping auto… any position the loop holds is sold first.", None)
+                stopped = await engine.auto_stop(target)
+                await update.effective_message.reply_text(
+                    (("🛑 Auto stopped: " + ", ".join(stopped)) if stopped else "No matching auto loop running.")
+                    + "\n\n" + auto_status_text(engine),
+                    reply_markup=auto_running_keyboard(engine), parse_mode=ParseMode.HTML)
         elif data == "stop":
             res = await engine.emergency_stop()
             await reply(update, f"🛑 Emergency stop done. Loops stopped: {esc(', '.join(res['loops']) or 'none')} · "
@@ -742,6 +885,23 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
         except Exception as exc:  # noqa: BLE001
             log.warning("availability check failed: %s", type(exc).__name__)
         engine.client.start_bbo_stream()
+        try:
+            from telegram import BotCommand
+            await application.bot.set_my_commands([
+                BotCommand("auto", "🤖 Auto Trade: pick market, size, delay with buttons"),
+                BotCommand("stop", "🛑 Emergency stop: stop all loops, cancel all orders"),
+                BotCommand("start", "Main menu"),
+                BotCommand("markets", "Arena books with live prices"),
+                BotCommand("buy", "Limit buy: /buy SYMBOL USD [price]"),
+                BotCommand("sell", "Limit sell: /sell SYMBOL QTY|all [price]"),
+                BotCommand("orders", "Open orders"),
+                BotCommand("balance", "Balances"),
+                BotCommand("positions", "Positions"),
+                BotCommand("volume", "Traded volume"),
+                BotCommand("stats", "Stats"),
+            ])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("set_my_commands failed: %s", type(exc).__name__)
         log.info("bot ready in %s mode", engine.mode)
 
     app.post_init = post_init

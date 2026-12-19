@@ -259,6 +259,10 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     for cc in cycles[:2]:
         print(f"   cycle #{cc['id']}: qty={cc['qty']} buy={cc['buy_price']} sell={cc['sell_price']} pnl={cc['pnl']} pts={cc['points']}")
     check("cycle updates sent", sum(1 for n in notes if "cycle #" in n) == 2, f"{len(notes)} notifications")
+    auto_sells = [o for o in store.list_orders(mode="dry", symbol=sym) if o["source"] == "auto" and o["side"] == "sell"]
+    check("auto sell leg uses limit sells at the live bid", len(auto_sells) >= 2 and all(o["type"] == "limit" for o in auto_sells),
+          f"{len(auto_sells)} auto sells, types={sorted({o['type'] for o in auto_sells})}")
+    check("buy-filled progress updates sent", sum(1 for n in notes if "bought" in n) >= 2)
     check("no orphan open orders after auto loop", len(await engine.open_orders()) == 0)
     _, holdings, _ = engine.paper_state()
     check("no leftover position after auto loop", holdings.get(sym, D(0)) == 0)
@@ -351,6 +355,68 @@ async def test_bot() -> None:
     check("access: second user blocked before lock", not bot.is_authorized(store, 222))
     store.set_setting("owner_id", "111")
     check("access: locked owner allowed, others blocked", bot.is_authorized(store, 111) and not bot.is_authorized(store, 333))
+    # Auto Trade button flow (no Telegram network; handlers called with stub updates)
+    menu_cbs = [b.callback_data for row in bot.main_menu().inline_keyboard for b in row]
+    check("main menu has 🤖 Auto Trade and 🛑 Stop Auto buttons", "auto" in menu_cbs and "autostop" in menu_cbs, ", ".join(menu_cbs))
+
+    class Msg:
+        def __init__(self):
+            self.sent = []
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            self.sent.append((text, reply_markup))
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+        async def answer(self, *a, **k):
+            return None
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Msg.sent.append((text, reply_markup))
+
+    class U:
+        def __init__(self, data=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg()
+            self.effective_user = type("Usr", (), {"id": 111})()
+            self.effective_chat = type("Ch", (), {"id": 111})()
+
+    class Ctx:
+        def __init__(self, args=None):
+            self.args = args or []
+            self.application = app
+    Msg.sent = []
+    shown = []
+    for data in ["auto", "am:TSLAC", "as:TSLAC:10", "ad:TSLAC:10:120"]:
+        u = U(data)
+        await bot.on_callback(u, Ctx())
+        shown.append((Msg.sent or u.effective_message.sent)[-1])
+        Msg.sent = []
+    mk = [b.callback_data for row in shown[0][1].inline_keyboard for b in row]
+    sz = [b.callback_data for row in shown[1][1].inline_keyboard for b in row]
+    dl = [b.callback_data for row in shown[2][1].inline_keyboard for b in row]
+    cf = [b.callback_data for row in shown[3][1].inline_keyboard for b in row]
+    check("Auto Trade picker: market -> size -> delay -> confirm", "am:TSLAC" in mk and "as:TSLAC:10" in sz
+          and "ad:TSLAC:10:120" in dl and "ag:TSLAC:10:120" in cf, f"confirm={cf}")
+    u = U()
+    await bot.cmd_auto(u, Ctx([]))
+    check("/auto with no args opens the Auto Trade picker", "Step 1/3" in u.effective_message.sent[-1][0])
+    u = U("ag:TSLAC:10:2")
+    await bot.on_callback(u, Ctx())
+    started = "TSLAC" in engine.jobs
+    check("▶️ Start Auto Trade button starts the loop", started, (Msg.sent or [("?", None)])[-1][0][:80])
+    await asyncio.sleep(3)
+    u = U("autostop")
+    await bot.on_callback(u, Ctx())
+    check("🛑 Stop Auto button stops the loop", "TSLAC" not in engine.jobs and not engine.auto_status())
+    _, holdings, _ = engine.paper_state()
+    check("Stop Auto leaves no held loop position", holdings.get("TSLAC", D(0)) == 0, f"held={holdings.get('TSLAC', D(0))}")
+    u = U()
+    await bot.cmd_auto(u, Ctx(["NVDAC", "5", "1", "1"]))
+    job = engine.jobs.get("NVDAC")
+    if job:
+        await asyncio.wait_for(job.task, timeout=60)
+    check("/auto SYMBOL USD DELAY MAX_CYCLES one-line start works", job is not None and job.cycles_done == 1,
+          f"cycles={getattr(job, 'cycles_done', None)} reason={getattr(job, 'stop_reason', None)}")
     await client.close()
     store.close()
 
