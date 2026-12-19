@@ -248,7 +248,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
         check("max daily volume cap blocks order", False)
     except TradeError as exc:
         check("max daily volume cap blocks order", "volume cap" in str(exc), str(exc))
-    engine.set_limit("max_vol", D("5000"))
+    engine.set_limit("max_vol", D("10000"))
 
     notes.clear()
     job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2)
@@ -268,7 +268,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     check("no leftover position after auto loop", holdings.get(sym, D(0)) == 0)
 
     try:
-        await engine.auto_start(sym, D("100"))
+        await engine.auto_start(sym, D("200"))
         check("auto start above max_order blocked", False)
     except TradeError as exc:
         check("auto start above max_order blocked", "max order" in str(exc), str(exc))
@@ -334,6 +334,16 @@ async def test_bot() -> None:
     client = TrueMarketsClient(None)
     engine = Engine(client, store)
     app = bot.build_app("123456:TEST-TOKEN-NOT-REAL", engine, store)
+    lims = engine.limits()
+    check("default limits: max order $100, daily volume $10000",
+          lims["max_order"] == D("100") and lims["max_vol"] == D("10000"),
+          f"max_order={lims['max_order']} max_vol={lims['max_vol']}")
+    buy_btns = [b for row in bot.symbol_keyboard("NVDAC", engine).inline_keyboard for b in row
+                if (b.callback_data or "").startswith("b:")]
+    check("buy buttons are $5 $10 $25 $50 with matching callbacks",
+          [b.text for b in buy_btns] == ["Buy $5", "Buy $10", "Buy $25", "Buy $50"]
+          and [b.callback_data for b in buy_btns] == ["b:NVDAC:5", "b:NVDAC:10", "b:NVDAC:25", "b:NVDAC:50"],
+          str([(b.text, b.callback_data) for b in buy_btns]))
     cmds = set()
     for group in app.handlers.values():
         for h in group:

@@ -163,7 +163,7 @@ def markets_keyboard(symbols: list[str]) -> InlineKeyboardMarkup:
 
 def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
     lim = engine.limits()["max_order"]
-    amounts = [a for a in (D(5), D(10), D(25), D(50)) if a <= lim][:3] or [lim]
+    amounts = [a for a in (D(5), D(10), D(25), D(50)) if a <= lim] or [lim]
     rows = [[InlineKeyboardButton(f"Buy ${fmt(a)}", callback_data=f"b:{sym}:{fmt(a)}") for a in amounts]]
     rows.append([InlineKeyboardButton("Sell 50% (limit)", callback_data=f"s50:{sym}"),
                  InlineKeyboardButton("Sell all (limit)", callback_data=f"sa:{sym}")])
