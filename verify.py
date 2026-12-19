@@ -530,6 +530,132 @@ async def test_bot() -> None:
     store.close()
 
 
+async def test_trade_report_sync() -> None:
+    print("\n== 6. Live fill sync from exchange trade reports (maker/taker, Arena points, dedup) ==")
+    import bot
+    from engine import maker_share
+
+    class FakeClient:
+        has_key = True
+
+        def __init__(self, orders, reports, fail_reports=False):
+            self.orders, self.reports, self.fail_reports = orders, reports, fail_reports
+
+        async def list_all_orders(self, venue="cefi", max_pages=50):
+            return [dict(o) for o in self.orders]
+
+        async def list_cefi_trade_reports(self, max_pages=100):
+            if self.fail_reports:
+                raise RuntimeError("activity unavailable")
+            return [dict(t) for t in self.reports]
+
+    def order(oid, sym, side, typ, qty, filled, vwap, status):
+        return {"order_id": oid, "asset_symbol": sym, "side": side, "type": typ, "price": vwap, "qty": qty,
+                "executed_qty": filled, "executed_vwap": vwap, "status": status,
+                "updated_at": "2026-12-19T21:11:48.784665Z"}
+
+    def trade(oid, mid, qty, px, flag):
+        return {"msg_type": "REPORT_TRADE", "external_id": oid, "match_id": mid, "trade_qty": qty,
+                "trade_price": px, "liq_flag": flag}
+
+    orders = [
+        # Partially filled resting MSTR limit buy: rested, but its fills were TAKER.
+        order("m1", "MSTR", "buy", "limit", "0.404", "0.288", "61.75", "active"),
+        order("h1", "HOODC", "sell", "limit", "0.333", "0.333", "74.86", "complete"),
+        # Mixed order: part maker (SETTER), part taker.
+        order("x1", "SPY", "buy", "limit", "0.1", "0.1", "700", "complete"),
+        # Filled order with no trade reports -> taker fallback.
+        order("n1", "AAPLC", "buy", "market", "0.01", "0.01", "200", "complete"),
+        order("c1", "NVDA", "buy", "limit", "0.1", "0", "140", "canceled"),
+    ]
+    reports = [
+        trade("m1", "a", "0.2", "61.75", "TAKER"),
+        trade("m1", "b", "0.088", "61.75", "TAKER"),
+        trade("h1", "c", "0.333", "74.86", "TAKER"),
+        trade("x1", "d", "0.04", "700", "SETTER"),
+        trade("x1", "e", "0.06", "700", "TAKER"),
+    ]
+    dup_reports = reports + [dict(reports[0]), dict(reports[3])]  # overlapping pages repeat trades
+
+    exp_vol = D("0.288") * D("61.75") + D("0.333") * D("74.86") + D("0.1") * D("700") + D("0.01") * D("200")
+    exp_maker = D("0.04") * D("700")
+    exp_pts = (D("0.288") * D("61.75")) * 10 + (D("0.333") * D("74.86")) * 10 + \
+        (D("0.04") * D("700")) * 30 + (D("0.06") * D("700")) * 10 + (D("0.01") * D("200")) * 10
+
+    tmp = tempfile.mkdtemp(prefix="tmsync-")
+    store = Store(os.path.join(tmp, "s.db"))
+    eng = Engine(FakeClient(orders, dup_reports), store.for_user(7006058041), dry_run_default=False)
+    eng.mode = "live"
+    check("fresh DB starts empty before sync", len(store.for_user(7006058041).filled_orders_chrono("live")) == 0)
+    ok = await eng.sync_live_fills()
+    st = await eng.stats()
+    check("sync succeeds", ok)
+    check("sync counts only filled orders (4)", st["fills"] == 4, f"fills={st['fills']}")
+    check("synced volume matches exchange", abs(st["volume"] - exp_vol) < D("0.0001"), f"{st['volume']} vs {exp_vol}")
+    m1 = eng.store.get_order("m1")
+    check("partially filled resting MSTR buy is NOT counted as maker",
+          m1["liquidity"] == "taker" and D(m1["maker_notional"] or 0) == 0 and
+          abs(D(m1["points"]) - D("0.288") * D("61.75") * 10) < D("0.0001"),
+          f"liquidity={m1['liquidity']} maker_notional={m1['maker_notional']} points={m1['points']}")
+    x1 = eng.store.get_order("x1")
+    check("mixed maker/taker order split exactly", x1["liquidity"] == "mixed" and
+          abs(D(x1["maker_notional"]) - exp_maker) < D("0.0001"), f"{x1['liquidity']} {x1['maker_notional']}")
+    check("maker/taker volume split", abs(st["maker_volume"] - exp_maker) < D("0.0001") and
+          abs(st["taker_volume"] - (exp_vol - exp_maker)) < D("0.0001"),
+          f"maker={st['maker_volume']} taker={st['taker_volume']}")
+    check("Arena points tally from trade reports (duplicate reports ignored)",
+          abs(st["points"] - exp_pts) < D("0.001"), f"{st['points']} vs {exp_pts}")
+    n1 = eng.store.get_order("n1")
+    check("filled order without trade reports falls back to taker", n1["liquidity"] == "taker")
+
+    await eng.sync_live_fills()
+    await eng.sync_live_fills()
+    st2 = await eng.stats()
+    check("repeated syncs do not duplicate fills/volume/points",
+          st2["fills"] == 4 and st2["volume"] == st["volume"] and st2["points"] == st["points"],
+          f"fills={st2['fills']}")
+
+    # Fresh DB again (simulates a redeploy wipe) gives the same totals.
+    store_b = Store(os.path.join(tmp, "b.db"))
+    eng_b = Engine(FakeClient(orders, reports), store_b.for_user(7006058041), dry_run_default=False)
+    eng_b.mode = "live"
+    st_b = await eng_b.stats()
+    check("after a DB wipe, resync reproduces identical volume and points",
+          st_b["fills"] == 4 and abs(st_b["volume"] - st["volume"]) < D("1e-9") and abs(st_b["points"] - st["points"]) < D("1e-9"))
+
+    txt = await bot.volume_text(eng)
+    check("/volume renders maker/taker split (maker_share imported)", "Maker:" in txt and "Taker:" in txt)
+    check("/volume shows the synced Arena points", f"{st['points']:,.1f}" in txt, txt[:300])
+
+    # Trade report endpoint down: fallback must not treat a rested order as maker.
+    store_c = Store(os.path.join(tmp, "c.db"))
+    eng_c = Engine(FakeClient(orders, [], fail_reports=True), store_c.for_user(7006058041), dry_run_default=False)
+    eng_c.mode = "live"
+    st_c = await eng_c.stats()
+    mc = eng_c.store.get_order("m1")
+    check("reports unavailable: rested partial fill still counted as taker", mc["liquidity"] == "taker" and
+          st_c["maker_volume"] == 0, f"{mc['liquidity']} maker={st_c['maker_volume']}")
+
+    # Owner routing survives a DB wipe when OWNER_TELEGRAM_USER_ID is pinned.
+    old_owner = os.environ.get("OWNER_TELEGRAM_USER_ID")
+    old_allowed = os.environ.get("ALLOWED_TELEGRAM_USER_IDS")
+    try:
+        os.environ["OWNER_TELEGRAM_USER_ID"] = "7006058041"
+        os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+        fresh = Store(os.path.join(tmp, "fresh.db"))
+        check("pinned OWNER_TELEGRAM_USER_ID identifies owner on an empty DB", bot.is_owner(fresh, 7006058041))
+        fresh.close()
+    finally:
+        if old_owner is None:
+            os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        else:
+            os.environ["OWNER_TELEGRAM_USER_ID"] = old_owner
+        if old_allowed is not None:
+            os.environ["ALLOWED_TELEGRAM_USER_IDS"] = old_allowed
+    for s_ in (store, store_b, store_c):
+        s_.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -540,6 +666,7 @@ async def main() -> int:
     finally:
         await client.close()
     await test_bot()
+    await test_trade_report_sync()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

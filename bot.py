@@ -21,7 +21,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           MessageHandler, filters)
 
 import rules
-from engine import Engine, TradeError, to_dec, usd
+from engine import Engine, TradeError, maker_share, to_dec, usd
 from rules import D, fmt
 from store import Store
 from tmauth import AuthError, TrueMarketsAuth, load_key_from_env, parse_key_bundle
@@ -469,10 +469,9 @@ async def volume_text(engine: Engine) -> str:
                 buy_v += v
             else:
                 sell_v += v
-            if o.get("liquidity") == "maker":
-                maker_v += v
-            else:
-                taker_v += v
+            m = maker_share(o, v)
+            maker_v += m
+            taker_v += v - m
             if (o.get("updated_at") or o.get("created_at") or 0) >= today_start:
                 today_v += v
             if o.get("points"):
@@ -1232,6 +1231,12 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
         except Exception as exc:  # noqa: BLE001
             log.warning("availability check failed: %s", type(exc).__name__)
         engine.client.start_bbo_stream()
+        if not engine.is_dry:
+            # Rebuild live volume / Arena points from True Markets right away (DB is wiped on redeploy).
+            try:
+                await engine.sync_live_fills()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("startup live fill sync failed: %s", type(exc).__name__)
         try:
             from telegram import BotCommand
             await application.bot.set_my_commands([

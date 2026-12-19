@@ -51,6 +51,17 @@ def _parse_ts(value) -> float | None:
         return None
 
 
+def maker_share(o: dict, notional: Decimal) -> Decimal:
+    """Maker part of an order's notional (exchange trade reports; falls back to the order liquidity flag)."""
+    mn = o.get("maker_notional")
+    if mn not in (None, ""):
+        try:
+            return min(D(mn), notional)
+        except Exception:  # noqa: BLE001
+            pass
+    return notional if o.get("liquidity") == "maker" else D(0)
+
+
 def day_start_utc() -> float:
     now = datetime.now(timezone.utc)
     return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
@@ -263,6 +274,20 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.warning("live fill sync failed: %s", exc)
             return False
+        trades_by_order: dict[str, list[dict]] = {}
+        seen_trades: set[str] = set()
+        try:
+            for t in await self.client.list_cefi_trade_reports():
+                ext = t.get("external_id")
+                if not ext:
+                    continue
+                key = str(t.get("match_id") or "") + "|" + str(ext)
+                if t.get("match_id") and key in seen_trades:
+                    continue  # same trade reported twice (e.g. overlapping pages)
+                seen_trades.add(key)
+                trades_by_order.setdefault(str(ext), []).append(t)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cefi trade report sync failed (liquidity falls back to taker): %s", exc)
         for d in remote:
             oid = d.get("order_id") or d.get("id")
             if not oid:
@@ -291,18 +316,41 @@ class Engine:
                 fields["fee"] = str(d.get("fee"))
             if status == "active" and local.get("type") == "limit":
                 fields["note"] = "rested"
-            if filled > 0 and not local.get("liquidity"):
-                fields["liquidity"] = "maker" if (local.get("type") == "limit" and
-                                                   (local.get("note") == "rested" or fields.get("note") == "rested")) else "taker"
-            if filled > 0:
-                px = D(str(fields.get("avg_price") or local.get("avg_price") or local.get("price") or 0))
-                liq = fields.get("liquidity") or local.get("liquidity") or "taker"
-                fields["points"] = fmt(arena_points(local.get("symbol", ""), filled * px, liq))
+            reports = trades_by_order.get(str(oid))
+            if filled > 0 and reports:
+                # Exchange liquidity flags are authoritative (SETTER is a maker fill).
+                maker_n = taker_n = pts = D(0)
+                for t in reports:
+                    n = D(str(t.get("trade_qty") or 0)) * D(str(t.get("trade_price") or 0))
+                    liq_t = "maker" if str(t.get("liq_flag") or "").upper() in ("MAKER", "SETTER") else "taker"
+                    if liq_t == "maker":
+                        maker_n += n
+                    else:
+                        taker_n += n
+                    pts += arena_points(local.get("symbol", ""), n, liq_t)
+                fields["maker_notional"] = fmt(maker_n)
+                fields["liquidity"] = "maker" if taker_n == 0 else ("taker" if maker_n == 0 else "mixed")
+                fields["points"] = fmt(pts)
+            else:
+                if filled > 0 and not local.get("liquidity"):
+                    fields["liquidity"] = "taker"
+                if filled > 0:
+                    px = D(str(fields.get("avg_price") or local.get("avg_price") or local.get("price") or 0))
+                    liq = fields.get("liquidity") or local.get("liquidity") or "taker"
+                    if liq == "mixed" and local.get("points"):
+                        pass
+                    else:
+                        fields["points"] = fmt(arena_points(local.get("symbol", ""), filled * px, "maker" if liq == "maker" else "taker"))
             ts = _parse_ts(d.get("updated_at"))
             self.store.update_order(oid, **fields)
             if ts is not None and filled > 0:
                 # Keep the exchange fill time so "today" uses the real execution day.
                 self.store.set_updated_at(oid, ts)
+        rows = self.store.filled_orders_chrono("live")
+        vol = sum((D(o["filled_qty"]) * D(o["avg_price"] or o["price"] or 0) for o in rows), D(0))
+        pts = sum((D(o["points"]) for o in rows if o["points"]), D(0))
+        log.info("live fill sync: %d filled orders, volume $%.2f, est Arena points %.1f (trade reports for %d orders)",
+                 len(rows), vol, pts, len(trades_by_order))
         return True
 
     # ---------------- safety ----------------
@@ -644,12 +692,14 @@ class Engine:
             n = fq * px
             vol += n
             fills += 1
-            liq = o["liquidity"] or "taker"
-            if liq == "maker":
-                maker_vol += n
+            m = maker_share(o, n)
+            maker_vol += m
+            taker_vol += n - m
+            if o["points"]:
+                pts += D(o["points"])
             else:
-                taker_vol += n
-            pts += D(o["points"]) if o["points"] else arena_points(o["symbol"], n, liq)
+                mult = D(10) if o["symbol"].upper() in LOW_LIQ_SYMBOLS else D(1)
+                pts += (m * 3 + (n - m)) * mult
         return {"mode": self.mode, "volume": vol, "points": pts, "maker_volume": maker_vol,
                 "taker_volume": taker_vol, "fills": fills, "realized_pnl": self.realized_pnl(),
                 "today_volume": self.daily_volume(), "today_pnl": self.realized_pnl(day_start_utc()),

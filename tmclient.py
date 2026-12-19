@@ -14,6 +14,7 @@ import websockets
 from tmauth import USER_AGENT, TrueMarketsAuth
 
 BASE_URL = "https://api.truemarkets.co"
+CEFI_DIRECT_URL = "https://api.truex.co"
 
 log = logging.getLogger("truemarket.client")
 
@@ -341,6 +342,35 @@ class TrueMarketsClient:
             cursor = data.get("next_cursor") or (data.get("pagination") or {}).get("next_cursor")
             if not cursor:
                 break
+        return out
+
+    async def list_cefi_trade_reports(self, max_pages: int = 100) -> list[dict]:
+        """REPORT_TRADE activity from the CeFi exchange (full history), with liq_flag TAKER/MAKER/SETTER.
+
+        `external_id` on each report is the gateway order id. Needs the same bearer token plus the
+        x-truex-auth-timestamp header (Unix seconds).
+        """
+        if self.auth is None:
+            raise TMError("No True Markets API key configured")
+        out: list[dict] = []
+        skip = 0
+        for _ in range(max_pages):
+            params = {"size": 100, "skip": skip, "msg_type": "REPORT_TRADE"}
+            headers = {"Authorization": "Bearer " + await self.auth.access_token(),
+                       "x-truex-auth-timestamp": str(int(time.time()))}
+            resp = await self.http.get(CEFI_DIRECT_URL + "/v1/cefi/orders/activity", params=params, headers=headers)
+            if resp.status_code == 401:
+                headers["Authorization"] = "Bearer " + await self.auth.access_token(force_refresh=True)
+                headers["x-truex-auth-timestamp"] = str(int(time.time()))
+                resp = await self.http.get(CEFI_DIRECT_URL + "/v1/cefi/orders/activity", params=params, headers=headers)
+            if resp.status_code >= 400:
+                raise TMError(f"GET /v1/cefi/orders/activity failed: HTTP {resp.status_code}", resp.status_code)
+            data = resp.json()
+            items = data if isinstance(data, list) else (data.get("data") or [])
+            out.extend(x for x in items if x.get("msg_type", "REPORT_TRADE") == "REPORT_TRADE")
+            if len(items) < 100:
+                break
+            skip += 100
         return out
 
     async def cancel_order(self, order_id: str) -> dict:

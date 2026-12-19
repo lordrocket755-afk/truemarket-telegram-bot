@@ -86,6 +86,9 @@ class Store:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
             if "user_id" not in cols:
                 self.conn.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id TEXT NOT NULL DEFAULT '0'")
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "maker_notional" not in cols:
+            self.conn.execute("ALTER TABLE orders ADD COLUMN maker_notional TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_mode ON orders(user_id, mode, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_user_mode ON cycles(user_id, mode, id)")
 
