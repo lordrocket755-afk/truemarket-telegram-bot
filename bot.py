@@ -5,6 +5,7 @@ Limit-order manual trading + automated 2-minute buy/sell loop, dry-run by defaul
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -23,7 +24,7 @@ import rules
 from engine import Engine, TradeError, to_dec, usd
 from rules import D, fmt
 from store import Store
-from tmauth import AuthError, TrueMarketsAuth, load_key_from_env
+from tmauth import AuthError, TrueMarketsAuth, load_key_from_env, parse_key_bundle
 from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TMError, TrueMarketsClient
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -41,14 +42,42 @@ def env_bool(name: str, default: bool) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
-def allowed_ids_from_env() -> set[int]:
+def allowed_ids_list_from_env() -> list[int]:
     raw = os.environ.get("ALLOWED_TELEGRAM_USER_IDS", "")
-    out = set()
+    out: list[int] = []
     for part in raw.replace(";", ",").split(","):
         part = part.strip()
         if part.isdigit():
-            out.add(int(part))
+            uid = int(part)
+            if uid not in out:
+                out.append(uid)
     return out
+
+
+def allowed_ids_from_env() -> set[int]:
+    return set(allowed_ids_list_from_env())
+
+
+def is_public_mode() -> bool:
+    return env_bool("PUBLIC_MODE", True)
+
+
+def owner_user_id(store: Store) -> int | None:
+    raw = os.environ.get("OWNER_TELEGRAM_USER_ID", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    env_list = allowed_ids_list_from_env()
+    if env_list:
+        return env_list[0]
+    owner = store.get_setting("owner_id")
+    if owner and owner.isdigit():
+        return int(owner)
+    return None
+
+
+def is_owner(store: Store, user_id: int) -> bool:
+    oid = owner_user_id(store)
+    return oid is not None and user_id == oid
 
 
 # ---------------- access control ----------------
@@ -69,15 +98,27 @@ def is_authorized(store: Store, user_id: int) -> bool:
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     store: Store = context.application.bot_data["store"]
     user = update.effective_user
-    if user and is_authorized(store, user.id):
+    chat = update.effective_chat
+    if not user or not chat:
+        return False
+    if is_public_mode():
+        # Private DM only so users never accidentally paste API keys or trade in a group chat.
+        chat_type = getattr(chat, "type", "private")
+        if chat_type != "private":
+            return False
         return True
-    log.warning("ignored unauthorized user %s", user.id if user else "?")
+    if is_authorized(store, user.id):
+        return True
+    log.warning("ignored unauthorized user %s", user.id)
     return False
 
 
 # ---------------- keyboards ----------------
-def main_menu() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def main_menu(engine: Engine | None = None, owner: bool = True) -> InlineKeyboardMarkup:
+    rows = []
+    if engine is not None and not engine.client.has_key:
+        rows.append([InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")])
+    rows.extend([
         [InlineKeyboardButton("📊 Markets", callback_data="m:all"),
          InlineKeyboardButton("🔥 10× books", callback_data="m:10x")],
         [InlineKeyboardButton("📑 Orders", callback_data="orders"),
@@ -91,6 +132,16 @@ def main_menu() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
          InlineKeyboardButton("🛑 STOP ALL (kill switch)", callback_data="stop")],
     ])
+    if engine is not None and engine.client.has_key and not owner:
+        rows.append([InlineKeyboardButton("🔌 Disconnect Key", callback_data="disconnect")])
+    return InlineKeyboardMarkup(rows)
+
+
+def positions_keyboard(held_symbols: list[str]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(f"💸 Sell {s} (limit)", callback_data=f"ps:{s}")] for s in held_symbols]
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="positions"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
 
 
 def markets_keyboard(symbols: list[str]) -> InlineKeyboardMarkup:
@@ -259,7 +310,9 @@ HELP = """<b>True Markets Arena trading bot</b>
 🛑 Stop Auto – stops loops (a held position is sold first)
 /stop – emergency kill switch (stops loops, cancels all orders)
 
-<b>Safety</b>
+<b>Account &amp; Safety</b>
+/connect – connect your own True Markets API key (DM only)
+/disconnect – remove your saved API key &amp; stop your loops
 /mode [dry|live] · /limits · /setlimit &lt;max_order|max_vol|max_loss&gt; &lt;usd&gt;
 """
 
@@ -326,7 +379,7 @@ async def balance_text(engine: Engine) -> str:
     return "\n".join(lines) if len(lines) > 1 else lines[0] + "\nNo balances."
 
 
-async def positions_text(engine: Engine) -> str:
+async def positions_view(engine: Engine) -> tuple[str, list[str]]:
     lines = [f"<b>Positions</b> · {mode_tag(engine)}"]
     holdings: dict[str, D] = {}
     cost: dict[str, D] = {}
@@ -353,13 +406,13 @@ async def positions_text(engine: Engine) -> str:
                 q[o["symbol"]] = max(held - fq, D(0))
         cost = c
         tracked_qty = q
-    any_pos = False
+    held_symbols: list[str] = []
     for s, qty in sorted(holdings.items()):
         if qty <= 0:
             continue
-        any_pos = True
+        held_symbols.append(s)
         try:
-            last = await engine.live_price(s)
+            last = (await engine.quote(s))["mid"]
         except Exception:  # noqa: BLE001
             last = None
         basis_qty = qty if engine.is_dry else tracked_qty.get(s, D(0))
@@ -372,9 +425,14 @@ async def positions_text(engine: Engine) -> str:
             if last is not None:
                 line += f" · uPnL {usd((last - avg) * min(qty, basis_qty))}"
         lines.append(line)
-    if not any_pos:
+    if not held_symbols:
         lines.append("No open positions.")
-    return "\n".join(lines)
+    return "\n".join(lines), held_symbols
+
+
+async def positions_text(engine: Engine) -> str:
+    text, _ = await positions_view(engine)
+    return text
 
 
 async def stats_text(engine: Engine) -> str:
@@ -485,8 +543,58 @@ def limits_text(engine: Engine) -> str:
 
 
 # ---------------- command handlers ----------------
-def E(context) -> Engine:
+def _attach_user_notify(application: Application, engine: Engine, owner: bool) -> None:
+    env_chat = os.environ.get("NOTIFY_CHAT_ID") if owner else None
+
+    async def notify(text: str):
+        target = env_chat or engine.store.get_setting("notify_chat_id")
+        if target:
+            await application.bot.send_message(int(target), text)
+
+    engine.notify = notify
+
+
+def get_user_engine(application: Application, user_id: int) -> Engine:
+    store: Store = application.bot_data["store"]
+    owner_engine: Engine = application.bot_data["owner_engine"]
+    if is_owner(store, user_id) or not is_public_mode():
+        return owner_engine
+    engines: dict[int, Engine] = application.bot_data.setdefault("engines", {})
+    if user_id in engines:
+        return engines[user_id]
+    shared: TrueMarketsClient = application.bot_data["shared_client"]
+    base_url = shared.base_url
+    token = application.bot_data.get("token", "")
+    auth = None
+    dry_default = True
+    if token:
+        saved = store.load_user_key(user_id, token)
+        if saved:
+            try:
+                key_id, priv_key = parse_key_bundle(json.loads(saved[1]))
+                auth = TrueMarketsAuth(key_id, priv_key, base_url)
+                dry_default = False
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not restore saved key for user %s: %s", user_id, type(exc).__name__)
+    client = TrueMarketsClient(auth, base_url, shared_market=shared)
+    eng = Engine(client, store.for_user(user_id), dry_run_default=dry_default,
+                 fill_timeout=owner_engine.fill_timeout, poll_interval=owner_engine.poll_interval)
+    _attach_user_notify(application, eng, owner=False)
+    engines[user_id] = eng
+    return eng
+
+
+def E(context, update: Update | None = None) -> Engine:
+    if update is not None and update.effective_user is not None:
+        return get_user_engine(context.application, update.effective_user.id)
     return context.application.bot_data["engine"]
+
+
+def menu_for(context, update: Update, engine: Engine | None = None) -> InlineKeyboardMarkup:
+    eng = engine or E(context, update)
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id if update.effective_user else 0
+    return main_menu(eng, owner=is_owner(store, uid) or not is_public_mode())
 
 
 async def reply(update: Update, text: str, kb=None):
@@ -506,13 +614,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     store: Store = context.application.bot_data["store"]
     uid = update.effective_user.id
-    if not allowed_ids_from_env() and not store.get_setting("owner_id"):
+    engine = E(context, update)
+    owner = is_owner(store, uid) or not is_public_mode()
+    if not is_public_mode() and not allowed_ids_from_env() and not store.get_setting("owner_id"):
         extra = (f"\n\nYour Telegram user ID is <code>{uid}</code>. "
                  "Tap 🔒 Lock to restrict this bot to you, or set ALLOWED_TELEGRAM_USER_IDS.")
-        kb = list(main_menu().inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
-        await reply(update, HELP + f"\nMode: {mode_tag(E(context))}" + extra, InlineKeyboardMarkup(kb))
+        kb = list(main_menu(engine, owner=True).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
+        await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, InlineKeyboardMarkup(kb))
         return
-    await reply(update, HELP + f"\nMode: {mode_tag(E(context))}", main_menu())
+    extra = ""
+    if not engine.client.has_key:
+        extra = "\n\n🔑 <b>Not connected yet.</b> Tap <b>🔑 Connect API Key</b> below to link your own True Markets account, or try Dry Run right away."
+    await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, main_menu(engine, owner=owner))
 
 
 async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -520,7 +633,7 @@ async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     which = (context.args[0].lower() if context.args else "all")
     which = "10x" if which in ("10x", "10×", "low") else "all"
-    text, syms = await markets_text(E(context), which)
+    text, syms = await markets_text(E(context, update), which)
     await reply(update, text, markets_keyboard(syms))
 
 
@@ -530,10 +643,11 @@ async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
         await reply(update, "Usage: /buy &lt;symbol&gt; &lt;usd&gt; [price]")
         return
+    engine = E(context, update)
     try:
         price = to_dec(context.args[2], "price") if len(context.args) > 2 else None
-        o = await E(context).buy(context.args[0], to_dec(context.args[1], "usd"), price)
-        await reply(update, order_result(o, E(context)), main_menu())
+        o = await engine.buy(context.args[0], to_dec(context.args[1], "usd"), price)
+        await reply(update, order_result(o, engine), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -544,10 +658,11 @@ async def cmd_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
         await reply(update, "Usage: /sell &lt;symbol&gt; &lt;qty|all&gt; [price]")
         return
+    engine = E(context, update)
     try:
         price = to_dec(context.args[2], "price") if len(context.args) > 2 else None
-        o = await E(context).sell(context.args[0], context.args[1], price)
-        await reply(update, order_result(o, E(context)), main_menu())
+        o = await engine.sell(context.args[0], context.args[1], price)
+        await reply(update, order_result(o, engine), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -558,9 +673,10 @@ async def cmd_msell(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
         await reply(update, "Usage: /msell &lt;symbol&gt; &lt;qty|all&gt;")
         return
+    engine = E(context, update)
     try:
-        o = await E(context).sell(context.args[0], context.args[1], None, market=True)
-        await reply(update, order_result(o, E(context)), main_menu())
+        o = await engine.sell(context.args[0], context.args[1], None, market=True)
+        await reply(update, order_result(o, engine), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -568,8 +684,9 @@ async def cmd_msell(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
+    engine = E(context, update)
     try:
-        await reply(update, await orders_text(E(context)), main_menu())
+        await reply(update, await orders_text(engine), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -580,13 +697,14 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await reply(update, "Usage: /cancel &lt;id|all&gt;")
         return
+    engine = E(context, update)
     try:
         if context.args[0].lower() == "all":
-            n = await E(context).cancel_all()
-            await reply(update, f"Canceled {n} open order(s).", main_menu())
+            n = await engine.cancel_all()
+            await reply(update, f"Canceled {n} open order(s).", menu_for(context, update, engine))
         else:
-            o = await E(context).cancel(context.args[0])
-            await reply(update, "Canceled:\n" + order_line(o), main_menu())
+            o = await engine.cancel(context.args[0])
+            await reply(update, "Canceled:\n" + order_line(o), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -594,8 +712,9 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
+    engine = E(context, update)
     try:
-        await reply(update, await balance_text(E(context)), main_menu())
+        await reply(update, await balance_text(engine), menu_for(context, update, engine))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -603,8 +722,10 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
+    engine = E(context, update)
     try:
-        await reply(update, await positions_text(E(context)), main_menu())
+        text, held = await positions_view(engine)
+        await reply(update, text, positions_keyboard(held))
     except (TradeError, TMError) as exc:
         await reply(update, "❌ " + esc(exc))
 
@@ -612,7 +733,8 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    await reply(update, await stats_text(E(context)), main_menu())
+    engine = E(context, update)
+    await reply(update, await stats_text(engine), menu_for(context, update, engine))
 
 
 async def start_auto_and_reply(update: Update, engine: Engine, sym: str, amount: Decimal, delay: float,
@@ -639,7 +761,7 @@ def parse_delay(raw: str) -> float:
 async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    engine = E(context)
+    engine = E(context, update)
     args = list(context.args or [])
     sub = args[0].lower() if args else ""
     try:
@@ -668,34 +790,37 @@ async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    await update.effective_message.reply_text("🛑 Kill switch: stopping all loops and canceling open orders…")
-    res = await E(context).emergency_stop()
+    engine = E(context, update)
+    await update.effective_message.reply_text("🛑 Kill switch: stopping all your loops and canceling your open orders…")
+    res = await engine.emergency_stop()
     held = ", ".join(f"{fmt(D(v))} {s}" for s, v in res["held"].items())
     text = (f"🛑 <b>Emergency stop done</b>\nLoops stopped: {esc(', '.join(res['loops']) or 'none')}\n"
             f"Open orders canceled: {esc(res['canceled'])}")
     if held:
         text += f"\n⚠️ Still held from a loop: {esc(held)}"
-    await update.effective_message.reply_text(text, reply_markup=main_menu(), parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(text, reply_markup=menu_for(context, update, engine), parse_mode=ParseMode.HTML)
 
 
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    engine = E(context)
+    engine = E(context, update)
     if not context.args:
-        await reply(update, f"Current mode: {mode_tag(engine)}\nUse /mode dry or /mode live.")
+        await reply(update, f"Current mode: {mode_tag(engine)}\nUse /mode dry or /mode live.", menu_for(context, update, engine))
         return
     want = context.args[0].lower()
     if want in ("dry", "paper", "dry-run"):
         try:
             engine.set_mode("dry")
-            await reply(update, "Switched to 🧪 DRY-RUN (paper).", main_menu())
+            await reply(update, "Switched to 🧪 DRY-RUN (paper).", menu_for(context, update, engine))
         except TradeError as exc:
             await reply(update, "❌ " + esc(exc))
         return
     if want == "live":
         if not engine.client.has_key:
-            await reply(update, "❌ Live mode needs a True Markets API key. Set TRUEMARKET_API_KEY_JSON or TRUEMARKET_API_KEY_FILE.")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")],
+                                       [InlineKeyboardButton("🏠 Menu", callback_data="menu")]])
+            await reply(update, "🔑 Live mode needs your True Markets API key.\nTap <b>🔑 Connect API Key</b> below (or send /connect) to link your account.", kb)
             return
         try:
             await engine.client.auth.access_token()
@@ -712,13 +837,14 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_volume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    await reply(update, await volume_text(E(context)), main_menu())
+    engine = E(context, update)
+    await reply(update, await volume_text(engine), menu_for(context, update, engine))
 
 
 async def cmd_limits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    await reply(update, limits_text(E(context)))
+    await reply(update, limits_text(E(context, update)))
 
 
 async def cmd_setlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -728,10 +854,193 @@ async def cmd_setlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "Usage: /setlimit &lt;max_order|max_vol|max_loss&gt; &lt;usd&gt;")
         return
     try:
-        E(context).set_limit(context.args[0].lower(), to_dec(context.args[1], "usd"))
-        await reply(update, limits_text(E(context)))
+        engine = E(context, update)
+        engine.set_limit(context.args[0].lower(), to_dec(context.args[1], "usd"))
+        await reply(update, limits_text(engine))
     except TradeError as exc:
         await reply(update, "❌ " + esc(exc))
+
+
+CONNECT_PROMPT = (
+    "🔑 <b>Connect your True Markets API Key</b>\n\n"
+    "1. Create an ES256 API key at <b>app.truemarkets.co</b> and download your <code>api-key.json</code>.\n"
+    "2. <b>Upload the .json file</b> here in DM, or <b>paste the JSON</b> as a message.\n\n"
+    "🔒 Your message will be deleted immediately after reading, your key is encrypted at rest, "
+    "and you can wipe it anytime with /disconnect."
+)
+
+
+async def cmd_connect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    if is_owner(store, uid):
+        engine = E(context, update)
+        if engine.client.has_key:
+            await reply(update, "✅ Your owner True Markets API key is already connected from the server environment.",
+                        menu_for(context, update, engine))
+            return
+    context.user_data["awaiting_key"] = True
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu")]])
+    await reply(update, CONNECT_PROMPT, kb)
+
+
+async def disconnect_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    context.user_data["awaiting_key"] = False
+    if is_owner(store, uid) and not store.has_user_key(uid):
+        engine = E(context, update)
+        await reply(update, "ℹ️ Your owner API key is loaded from the server environment, not stored in the database.",
+                    menu_for(context, update, engine))
+        return
+    engines: dict[int, Engine] = context.application.bot_data.setdefault("engines", {})
+    old = engines.pop(uid, None)
+    stopped: list[str] = []
+    if old is not None:
+        try:
+            stopped = await old.auto_stop("all")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await old.client.close()
+        except Exception:  # noqa: BLE001
+            pass
+    removed = store.delete_user_key(uid)
+    new_engine = get_user_engine(context.application, uid)
+    new_engine.store.set_setting("mode", "dry")
+    new_engine.mode = "dry"
+    extra = f" Stopped loops: {', '.join(stopped)}." if stopped else ""
+    msg = ("🔌 <b>Disconnected.</b> Your saved API key has been wiped and you're back in 🧪 DRY-RUN." + extra
+           if removed else "No saved API key found for your account." + extra)
+    await reply(update, msg, menu_for(context, update, new_engine))
+
+
+async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    await disconnect_user(update, context)
+
+
+def _decode_key_payload(raw_text: str) -> tuple[str, dict]:
+    raw = raw_text.strip()
+    if not raw.startswith("{"):
+        try:
+            raw = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8").strip()
+        except Exception as exc:  # noqa: BLE001
+            raise AuthError("That does not look like a True Markets API key JSON file.") from exc
+    try:
+        bundle = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AuthError("Invalid JSON. Please upload api-key.json or paste the full JSON object.") from exc
+    if not isinstance(bundle, dict):
+        raise AuthError("API key JSON must be a JSON object.")
+    key_id, _ = parse_key_bundle(bundle)
+    return key_id, bundle
+
+
+async def connect_user_key_raw(application: Application, user_id: int, chat_id: int, raw_text: str,
+                               validate_remote: bool = True) -> tuple[Engine, str]:
+    """Validate, encrypt, save, and activate a user's True Markets API key. Never logs key material."""
+    store: Store = application.bot_data["store"]
+    owner_engine: Engine = application.bot_data["owner_engine"]
+    shared: TrueMarketsClient = application.bot_data["shared_client"]
+    token: str = application.bot_data.get("token", "")
+    key_id, bundle = _decode_key_payload(raw_text)
+    key_id, priv_key = parse_key_bundle(bundle)
+    auth = TrueMarketsAuth(key_id, priv_key, shared.base_url)
+    test_client = TrueMarketsClient(auth, shared.base_url, shared_market=shared)
+    if validate_remote:
+        try:
+            await test_client.auth.access_token()
+            await test_client.balances()
+        except Exception as exc:
+            await test_client.close()
+            raise AuthError(f"True Markets rejected this API key ({type(exc).__name__}).") from exc
+    canonical = json.dumps(bundle, separators=(",", ":"))
+    store.save_user_key(user_id, key_id, canonical, token)
+    engines: dict[int, Engine] = application.bot_data.setdefault("engines", {})
+    old = engines.pop(user_id, None)
+    if old is not None:
+        try:
+            await old.auto_stop("all")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await old.client.close()
+        except Exception:  # noqa: BLE001
+            pass
+    user_store = store.for_user(user_id)
+    user_store.set_setting("notify_chat_id", str(chat_id))
+    user_store.set_setting("mode", "live")
+    eng = Engine(test_client, user_store, dry_run_default=False,
+                 fill_timeout=owner_engine.fill_timeout, poll_interval=owner_engine.poll_interval)
+    _attach_user_notify(application, eng, owner=False)
+    engines[user_id] = eng
+    return eng, key_id
+
+
+async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    msg = update.effective_message
+    if not msg or not update.effective_user or not update.effective_chat:
+        return
+    awaiting = bool(context.user_data.get("awaiting_key"))
+    raw_text = None
+    if msg.document:
+        fname = (msg.document.file_name or "").lower()
+        if not awaiting and not fname.endswith(".json"):
+            return
+        if (msg.document.file_size or 0) > 32_768:
+            await msg.reply_text("❌ File is too large for an API key JSON (max 32 KB).")
+            return
+        try:
+            f = await msg.document.get_file()
+            data = await f.download_as_bytearray()
+            raw_text = bytes(data).decode("utf-8", errors="strict")
+        except Exception:  # noqa: BLE001
+            await msg.reply_text("❌ Could not read that file. Please upload your UTF-8 api-key.json.")
+            return
+    elif msg.text:
+        txt = msg.text.strip()
+        looks_like_key = ("key_id" in txt and "private_key" in txt and "{" in txt)
+        if not awaiting and not looks_like_key:
+            return
+        raw_text = txt
+    else:
+        return
+
+    try:
+        await msg.delete()
+    except Exception:  # noqa: BLE001
+        pass
+
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    if is_owner(store, uid):
+        context.user_data["awaiting_key"] = False
+        engine = E(context, update)
+        await update.effective_chat.send_message(
+            "ℹ️ Your owner account already uses the server's API key from Render environment variables.",
+            reply_markup=menu_for(context, update, engine))
+        return
+
+    try:
+        engine, key_id = await connect_user_key_raw(context.application, uid, update.effective_chat.id, raw_text)
+        context.user_data["awaiting_key"] = False
+        await update.effective_chat.send_message(
+            f"✅ <b>API Key connected!</b> (key <code>{esc(key_id[:8])}…</code>)\n"
+            f"Mode: {mode_tag(engine)}\n"
+            "Your key message was deleted and stored encrypted. Use /disconnect anytime to remove it.",
+            reply_markup=menu_for(context, update, engine),
+            parse_mode=ParseMode.HTML)
+    except AuthError as exc:
+        await update.effective_chat.send_message(
+            f"❌ <b>Could not connect key:</b> {esc(exc)}\nTry uploading your <code>api-key.json</code> again or tap Cancel.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu")]]),
+            parse_mode=ParseMode.HTML)
 
 
 # ---------------- callbacks ----------------
@@ -739,7 +1048,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data0 = q.data or ""
     try:
-        if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")):
+        if data0.startswith("ps:"):
+            await q.answer(f"⏳ Selling {data0[3:]}…")
+        elif data0 == "positions":
+            await q.answer("🔄 Refreshing…")
+        elif data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")):
             await q.answer("⏳ Placing order…")
         else:
             await q.answer()
@@ -748,7 +1061,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     # Double-tap protection: ignore an identical trade tap repeated within 3 seconds.
-    if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")) and update.effective_user:
+    if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:", "ps:")) and update.effective_user:
         taps = context.application.bot_data.setdefault("recent_taps", {})
         key = (update.effective_user.id, data0)
         now = time.monotonic()
@@ -758,14 +1071,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         taps[key] = now
         for k in [k for k, t in taps.items() if now - t > 30]:
             taps.pop(k, None)
-    engine = E(context)
+    engine = E(context, update)
     if update.effective_chat:
-        context.application.bot_data["store"].set_setting("notify_chat_id", str(update.effective_chat.id))
+        engine.store.set_setting("notify_chat_id", str(update.effective_chat.id))
     store: Store = context.application.bot_data["store"]
-    data = q.data or ""
+    menu = menu_for(context, update, engine)
+    data = data0
     try:
         if data == "menu":
-            await reply(update, HELP + f"\nMode: {mode_tag(engine)}", main_menu())
+            context.user_data["awaiting_key"] = False
+            await reply(update, HELP + f"\nMode: {mode_tag(engine)}", menu)
+        elif data == "connect":
+            await cmd_connect(update, context)
+        elif data == "disconnect":
+            await disconnect_user(update, context)
         elif data.startswith("m:"):
             text, syms = await markets_text(engine, data[2:])
             await reply(update, text, markets_keyboard(syms))
@@ -785,6 +1104,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 o = await engine.sell(sym, fmt(qty))
                 await reply(update, order_result(o, engine), symbol_keyboard(sym, engine))
+        elif data.startswith("ps:"):
+            sym = data.split(":", 1)[1]
+            o = await engine.sell(sym, "all")
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📦 Positions", callback_data="positions"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+            ])
+            await reply(update, order_result(o, engine), kb)
         elif data.startswith("ms:"):
             sym = data.split(":")[1]
             o = await engine.sell(sym, "all", None, market=True)
@@ -794,17 +1121,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · {mode_tag(engine)}\n\n"
                                 "<b>Step 2/3:</b> pick the USD size per trade 👇", auto_size_keyboard(sym, engine))
         elif data == "orders":
-            await reply(update, await orders_text(engine), main_menu())
+            await reply(update, await orders_text(engine), menu)
         elif data == "balance":
-            await reply(update, await balance_text(engine), main_menu())
+            await reply(update, await balance_text(engine), menu)
         elif data == "positions":
-            await reply(update, await positions_text(engine), main_menu())
+            text, held = await positions_view(engine)
+            await reply(update, text, positions_keyboard(held))
         elif data == "volume":
-            await reply(update, await volume_text(engine), main_menu())
+            await reply(update, await volume_text(engine), menu)
         elif data == "stats":
-            await reply(update, await stats_text(engine), main_menu())
+            await reply(update, await stats_text(engine), menu)
         elif data == "limits":
-            await reply(update, limits_text(engine), main_menu())
+            await reply(update, limits_text(engine), menu)
         elif data == "autostatus":
             await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
         elif data == "auto":
@@ -816,13 +1144,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 "<b>Step 2/3:</b> pick the USD size per trade 👇", auto_size_keyboard(sym, engine))
         elif data.startswith("as:"):
             _, sym, amt = data.split(":")
-            await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · ${esc(amt)} per trade\n\n"
+            await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · $" + f"{esc(amt)} per trade\n\n"
                                 "<b>Step 3/3:</b> pick how long to hold between buy and sell 👇",
                         auto_delay_keyboard(sym, amt))
         elif data.startswith("ad:"):
             _, sym, amt, delay = data.split(":")
             await reply(update, f"<b>🤖 Confirm Auto Trade</b> · {mode_tag(engine)}\n\n"
-                                f"Market: <b>{esc(sym)}</b>\nSize: <b>${esc(amt)}</b> per trade\n"
+                                f"Market: <b>{esc(sym)}</b>\nSize: <b>$" + f"{esc(amt)}</b> per trade\n"
                                 f"Hold: <b>{delay_label(delay)}</b> between buy and sell\n"
                                 f"Cycles: until you stop\n\n"
                                 "Each cycle: limit buy at the live ask → hold → limit sell at the live bid.\n"
@@ -846,20 +1174,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "stop":
             res = await engine.emergency_stop()
             await reply(update, f"🛑 Emergency stop done. Loops stopped: {esc(', '.join(res['loops']) or 'none')} · "
-                                f"orders canceled: {esc(res['canceled'])}", main_menu())
+                                f"orders canceled: {esc(res['canceled'])}", menu)
         elif data == "lock":
             if allowed_ids_from_env():
-                await reply(update, "Access is controlled by ALLOWED_TELEGRAM_USER_IDS.", main_menu())
+                await reply(update, "Access is controlled by ALLOWED_TELEGRAM_USER_IDS.", menu)
             else:
                 store.set_setting("owner_id", str(update.effective_user.id))
-                await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", main_menu())
+                await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", menu)
         elif data == "live:yes":
             engine.set_mode("live")
-            await reply(update, "🔴 LIVE mode enabled. Real funds will be used.", main_menu())
+            await reply(update, "🔴 LIVE mode enabled. Real funds will be used.", menu_for(context, update, engine))
         elif data == "live:no":
-            await reply(update, f"Kept {mode_tag(engine)}.", main_menu())
+            await reply(update, f"Kept {mode_tag(engine)}.", menu)
     except (TradeError, TMError) as exc:
-        await reply(update, "❌ " + esc(exc), main_menu())
+        await reply(update, "❌ " + esc(exc), menu)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -877,26 +1205,26 @@ COMMANDS = {
     "msell": cmd_msell, "orders": cmd_orders, "cancel": cmd_cancel, "balance": cmd_balance,
     "positions": cmd_positions, "volume": cmd_volume, "stats": cmd_stats, "auto": cmd_auto, "stop": cmd_stop,
     "mode": cmd_mode, "limits": cmd_limits, "setlimit": cmd_setlimit,
+    "connect": cmd_connect, "disconnect": cmd_disconnect,
 }
 
 
 def build_app(token: str, engine: Engine, store: Store) -> Application:
     app = Application.builder().token(token).concurrent_updates(True).build()
     app.bot_data["engine"] = engine
+    app.bot_data["owner_engine"] = engine
+    app.bot_data["shared_client"] = engine.client
     app.bot_data["store"] = store
+    app.bot_data["token"] = token
+    app.bot_data["engines"] = {}
     for name, fn in COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler((filters.Document.ALL | (filters.TEXT & ~filters.COMMAND)), on_key_message))
     app.add_error_handler(on_error)
 
     async def post_init(application: Application):
-        chat = os.environ.get("NOTIFY_CHAT_ID")
-
-        async def notify(text: str):
-            target = chat or application.bot_data["store"].get_setting("notify_chat_id")
-            if target:
-                await application.bot.send_message(int(target), text)
-        engine.notify = notify
+        _attach_user_notify(application, engine, owner=True)
         try:
             av = await engine.client.availability()
             log.info("True Markets availability from this host: country=%s allowed_asset_classes=%s",
@@ -909,19 +1237,21 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
             await application.bot.set_my_commands([
                 BotCommand("auto", "🤖 Auto Trade: pick market, size, delay with buttons"),
                 BotCommand("stop", "🛑 Emergency stop: stop all loops, cancel all orders"),
+                BotCommand("connect", "🔑 Connect your own True Markets API key"),
+                BotCommand("disconnect", "🔌 Remove your saved API key"),
                 BotCommand("start", "Main menu"),
                 BotCommand("markets", "Arena books with live prices"),
                 BotCommand("buy", "Limit buy: /buy SYMBOL USD [price]"),
                 BotCommand("sell", "Limit sell: /sell SYMBOL QTY|all [price]"),
                 BotCommand("orders", "Open orders"),
                 BotCommand("balance", "Balances"),
-                BotCommand("positions", "Positions"),
+                BotCommand("positions", "Positions (with Sell & Refresh)"),
                 BotCommand("volume", "Traded volume"),
                 BotCommand("stats", "Stats"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)
-        log.info("bot ready in %s mode", engine.mode)
+        log.info("bot ready in %s mode (public=%s)", engine.mode, is_public_mode())
 
     app.post_init = post_init
     app.add_handler(MessageHandler(filters.COMMAND, remember_chat), group=1)
@@ -929,10 +1259,11 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
 
 
 async def remember_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    store: Store = context.application.bot_data["store"]
-    user = update.effective_user
-    if user and update.effective_chat and is_authorized(store, user.id):
-        store.set_setting("notify_chat_id", str(update.effective_chat.id))
+    if not await guard(update, context):
+        return
+    if update.effective_chat and update.effective_user:
+        eng = E(context, update)
+        eng.store.set_setting("notify_chat_id", str(update.effective_chat.id))
 
 
 def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:
@@ -947,7 +1278,9 @@ def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:
     except AuthError as exc:
         log.error("True Markets API key could not be loaded: %s", exc)
     client = TrueMarketsClient(auth, os.environ.get("TRUEMARKET_BASE_URL", "https://api.truemarkets.co"))
-    engine = Engine(client, store, dry_run_default=env_bool("DRY_RUN", True),
+    oid = owner_user_id(store)
+    owner_store = store.for_user(oid) if oid is not None else store
+    engine = Engine(client, owner_store, dry_run_default=env_bool("DRY_RUN", True),
                     fill_timeout=float(os.environ.get("FILL_TIMEOUT_SEC", "30")),
                     poll_interval=float(os.environ.get("POLL_INTERVAL_SEC", "2")))
     return engine, store, client

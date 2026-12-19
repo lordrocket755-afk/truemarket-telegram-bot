@@ -384,6 +384,7 @@ async def test_bot() -> None:
         def __init__(self, args=None):
             self.args = args or []
             self.application = app
+            self.user_data = {}
     Msg.sent = []
     shown = []
     for data in ["auto", "am:TSLAC", "as:TSLAC:10", "ad:TSLAC:10:120"]:
@@ -417,6 +418,114 @@ async def test_bot() -> None:
         await asyncio.wait_for(job.task, timeout=60)
     check("/auto SYMBOL USD DELAY MAX_CYCLES one-line start works", job is not None and job.cycles_done == 1,
           f"cycles={getattr(job, 'cycles_done', None)} reason={getattr(job, 'stop_reason', None)}")
+    # Positions Sell & Refresh buttons
+    await engine.buy("TSLAC", D("15"))
+    u_pos = U("positions")
+    await bot.on_callback(u_pos, Ctx())
+    pos_text, pos_kb = (Msg.sent or u_pos.effective_message.sent)[-1]
+    Msg.sent = []
+    pos_cbs = [b.callback_data for row in pos_kb.inline_keyboard for b in row]
+    pos_labels = [b.text for row in pos_kb.inline_keyboard for b in row]
+    check("Positions view includes per-symbol Sell button and Refresh + Menu",
+          "ps:TSLAC" in pos_cbs and "positions" in pos_cbs and "menu" in pos_cbs
+          and any("Sell TSLAC" in lb for lb in pos_labels) and any("Refresh" in lb for lb in pos_labels),
+          f"cbs={pos_cbs}")
+    u_sell = U("ps:TSLAC")
+    await bot.on_callback(u_sell, Ctx())
+    sell_text, _ = (Msg.sent or u_sell.effective_message.sent)[-1]
+    Msg.sent = []
+    _, h_after, _ = engine.paper_state()
+    check("Positions Sell button sells full held position cleanly",
+          "SELL TSLAC" in sell_text and h_after.get("TSLAC", D(0)) == 0, f"held={h_after.get('TSLAC', D(0))}")
+
+    # Multi-user isolation & encrypted per-user API key onboarding
+    old_allowed = os.environ.get("ALLOWED_TELEGRAM_USER_IDS")
+    old_pub = os.environ.get("PUBLIC_MODE")
+    os.environ["ALLOWED_TELEGRAM_USER_IDS"] = "7006058041"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        tmp2 = tempfile.mkdtemp(prefix="tmmulti-")
+        db2 = os.path.join(tmp2, "multi.db")
+        st2 = Store(db2)
+        owner_priv = ec.generate_private_key(ec.SECP256R1())
+        owner_auth = tmauth.TrueMarketsAuth("owner-key-id-1111", owner_priv)
+        owner_client = TrueMarketsClient(owner_auth)
+        owner_eng = Engine(owner_client, st2.for_user(7006058041), dry_run_default=True)
+        app2 = bot.build_app("999999:MULTI-TEST-SECRET-TOKEN", owner_eng, st2)
+
+        # Group chat blocked in public mode
+        class GrpU:
+            effective_user = type("Usr", (), {"id": 999001})()
+            effective_chat = type("Ch", (), {"id": -100123, "type": "supergroup"})()
+        class PrivU:
+            def __init__(self, uid):
+                self.callback_query = None
+                self.effective_message = Msg()
+                self.effective_user = type("Usr", (), {"id": uid})()
+                self.effective_chat = type("Ch", (), {"id": uid, "type": "private"})()
+        class Ctx2:
+            def __init__(self, args=None):
+                self.args = args or []
+                self.application = app2
+                self.user_data = {}
+
+        check("public mode blocks group chats", not await bot.guard(GrpU(), Ctx2()))
+        check("public mode allows any user in private DM", await bot.guard(PrivU(999001), Ctx2()))
+
+        eng_owner = bot.get_user_engine(app2, 7006058041)
+        eng_b = bot.get_user_engine(app2, 999001)
+        check("owner gets env key; public user B does NOT get owner key",
+              eng_owner is owner_eng and eng_owner.client.has_key and not eng_b.client.has_key)
+        check("public user B shares the single EBBO market client", eng_b.client._shared is owner_client)
+        b_menu_cbs = [b.callback_data for row in bot.main_menu(eng_b, owner=False).inline_keyboard for b in row]
+        check("unconnected public user sees Connect API Key button", "connect" in b_menu_cbs)
+
+        # User B connects their own ES256 key (encrypted at rest)
+        user_b_priv = ec.generate_private_key(ec.SECP256R1())
+        d_b64 = tmauth.b64u(user_b_priv.private_numbers().private_value.to_bytes(32, "big"))
+        b_bundle = json.dumps({"key_id": "userb-key-999001", "algorithm": "ES256",
+                               "private_key": {"kty": "EC", "crv": "P-256", "d": d_b64}})
+        eng_b_live, kid = await bot.connect_user_key_raw(app2, 999001, 999001, b_bundle, validate_remote=False)
+        raw_db_row = sqlite3.connect(db2).execute("SELECT encrypted_key FROM users WHERE user_id='999001'").fetchone()[0]
+        check("user B key is stored encrypted at rest (private scalar not in DB)",
+              kid == "userb-key-999001" and d_b64 not in raw_db_row and eng_b_live.client.has_key
+              and eng_b_live.client.auth.key_id == "userb-key-999001")
+
+        # Strict per-user isolation for orders, limits, and auto loops
+        eng_b_live.set_mode("dry")
+        eng_b_live.set_limit("max_order", D("77"))
+        eng_owner.set_limit("max_order", D("44"))
+        await eng_owner.buy("NVDAC", D("10"))
+        await eng_b_live.buy("TSLAC", D("10"))
+        owner_syms = {o["symbol"] for o in eng_owner.store.list_orders("dry")}
+        b_syms = {o["symbol"] for o in eng_b_live.store.list_orders("dry")}
+        check("strict per-user isolation for orders and limits",
+              owner_syms == {"NVDAC"} and b_syms == {"TSLAC"}
+              and eng_owner.limits()["max_order"] == D("44")
+              and eng_b_live.limits()["max_order"] == D("77"),
+              f"owner={owner_syms} b={b_syms}")
+
+        # /disconnect wipes user B key without touching owner
+        u_disc = PrivU(999001)
+        await bot.cmd_disconnect(u_disc, Ctx2())
+        eng_b_after = bot.get_user_engine(app2, 999001)
+        check("/disconnect removes user B key cleanly without touching owner",
+              not st2.has_user_key(999001) and not eng_b_after.client.has_key and eng_owner.client.has_key)
+
+        for e in list(app2.bot_data.get("engines", {}).values()):
+            await e.client.close()
+        await owner_client.close()
+        st2.close()
+    finally:
+        if old_allowed is None:
+            os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+        else:
+            os.environ["ALLOWED_TELEGRAM_USER_IDS"] = old_allowed
+        if old_pub is None:
+            os.environ.pop("PUBLIC_MODE", None)
+        else:
+            os.environ["PUBLIC_MODE"] = old_pub
+
     await client.close()
     store.close()
 

@@ -31,7 +31,8 @@ class TMError(Exception):
 
 
 class TrueMarketsClient:
-    def __init__(self, auth: TrueMarketsAuth | None = None, base_url: str = BASE_URL):
+    def __init__(self, auth: TrueMarketsAuth | None = None, base_url: str = BASE_URL,
+                 shared_market: TrueMarketsClient | None = None):
         self.base_url = base_url.rstrip("/")
         self.auth = auth
         self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
@@ -47,6 +48,7 @@ class TrueMarketsClient:
         self._bbo_seen = asyncio.Event()
         self._bbo_connected = False
         self._lock = asyncio.Lock()
+        self._shared = shared_market
 
     async def close(self) -> None:
         if self._bbo_task is not None:
@@ -59,6 +61,9 @@ class TrueMarketsClient:
 
     # ---------- live CeFi top of book (public CeFi EBBO websocket) ----------
     def start_bbo_stream(self) -> None:
+        if self._shared is not None:
+            self._shared.start_bbo_stream()
+            return
         if self._bbo_task is None or self._bbo_task.done():
             self._bbo_task = asyncio.create_task(self._bbo_loop(), name="tm-ebbo-stream")
 
@@ -169,6 +174,8 @@ class TrueMarketsClient:
         A cached book stays valid while the websocket is connected, even if the book has been
         quiet for a while (quiet books simply send no updates).
         """
+        if self._shared is not None:
+            return await self._shared.book(symbol, max_age=max_age, wait=wait)
         symbol = symbol.upper()
         self.start_bbo_stream()
         deadline = time.time() + wait
@@ -244,6 +251,8 @@ class TrueMarketsClient:
 
     # ---------- public market data ----------
     async def assets(self, max_age: float = 60) -> list[dict]:
+        if self._shared is not None:
+            return await self._shared.assets(max_age=max_age)
         async with self._lock:
             if self._catalog is None or time.time() - self._catalog_at > max_age:
                 data = await self._request("GET", "/v1/gateway/assets", params={"asset_class": "stock"})
@@ -262,6 +271,8 @@ class TrueMarketsClient:
 
     async def price(self, symbol: str, max_age: float = 5) -> dict:
         """Live price info: {'last': Decimal, 'change_24h_pct': Decimal|None}."""
+        if self._shared is not None:
+            return await self._shared.price(symbol, max_age=max_age)
         symbol = symbol.upper()
         cached = self._price_cache.get(symbol)
         if cached and time.time() - cached[0] < max_age:
@@ -286,6 +297,8 @@ class TrueMarketsClient:
         return info
 
     async def availability(self) -> dict:
+        if self._shared is not None:
+            return await self._shared.availability()
         return await self._request("GET", "/v1/gateway/assets/availability")
 
     # ---------- authenticated trading ----------
