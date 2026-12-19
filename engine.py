@@ -142,6 +142,39 @@ class Engine:
     async def live_price(self, symbol: str) -> Decimal:
         return (await self.client.price(symbol.upper().lstrip("$")))["last"]
 
+    async def quote(self, symbol: str) -> dict:
+        """Fresh market snapshot for pricing.
+
+        Prefers the live CeFi order book top (best bid / best ask). The REST candle price
+        (/v1/defi/market/prices) can lag the book, so it is only a fallback reference.
+        """
+        symbol = symbol.upper().lstrip("$")
+        book = None
+        try:
+            book = await self.client.book(symbol)
+        except Exception:  # noqa: BLE001
+            log.exception("order book lookup failed for %s", symbol)
+        candle = None
+        try:
+            candle = await self.live_price(symbol)
+        except Exception:  # noqa: BLE001
+            pass
+        bid = book.get("bid") if book else None
+        ask = book.get("ask") if book else None
+        if bid and ask:
+            ref = (bid + ask) / 2
+            source = "book"
+        elif bid or ask:
+            ref = bid or ask
+            source = "book"
+        elif candle:
+            ref = candle
+            source = "candle"
+        else:
+            raise TradeError(f"No live price available for {symbol} right now.")
+        return {"bid": bid, "ask": ask, "mid": ref, "last_trade": book.get("last_trade") if book else None,
+                "candle": candle, "source": source}
+
     # ---------------- accounting ----------------
     def paper_state(self) -> tuple[Decimal, dict[str, Decimal], dict[str, Decimal]]:
         """Replay dry-run fills: returns (USDC, holdings qty, avg cost)."""
@@ -272,15 +305,28 @@ class Engine:
             raise TradeError(f"{symbol} is not tradeable on the True Markets order book right now.")
         if order_type == "limit" and "limit" not in (asset.get("order_types") or ["limit"]):
             raise TradeError(f"{symbol} does not support limit orders right now.")
-        last = await self.live_price(symbol)
+        q = await self.quote(symbol)
+        last = q["mid"]
+        price_basis = "explicit"
         if order_type == "limit":
             if price is None:
-                # Default to the live price, rounded to the marketable side of the tick so it fills fast.
-                px = rules.round_price(last, "sell" if side == "buy" else "buy")
+                # Default: limit at the current market price on the side that fills now.
+                # A buy is priced at the best ask, a sell at the best bid, so the limit
+                # crosses the live book instead of resting away from it.
+                if side == "buy" and q["ask"]:
+                    px = rules.round_price(q["ask"], "sell")
+                    price_basis = "best ask"
+                elif side == "sell" and q["bid"]:
+                    px = rules.round_price(q["bid"], "buy")
+                    price_basis = "best bid"
+                else:
+                    px = rules.round_price(last, "sell" if side == "buy" else "buy")
+                    price_basis = "mid" if q["source"] == "book" else "reference price"
             else:
                 px = rules.round_price(price, "nearest")
         else:
             px = None
+            price_basis = "market"
         ref = px if px is not None else last
         if qty is None:
             if usd_amount is None:
@@ -305,11 +351,19 @@ class Engine:
             if avail < qty:
                 raise TradeError(f"Insufficient {symbol}: need {fmt(qty)}, available {fmt(max(avail, D(0)))}.")
 
+        log.info("placing %s %s %s qty=%s limit=%s basis=%s bid=%s ask=%s mid=%s quote_src=%s mode=%s",
+                 source, side, symbol, fmt(qty), fmt(px) if px is not None else "-", price_basis,
+                 fmt(q["bid"]) if q["bid"] else "-", fmt(q["ask"]) if q["ask"] else "-", fmt(q["mid"]),
+                 q["source"], self.mode)
         if self.is_dry:
-            return self._place_paper(symbol, side, order_type, qty, px, last, source)
-        return await self._place_live(asset, symbol, side, order_type, qty, px, last, source)
+            out = self._place_paper(symbol, side, order_type, qty, px, last, source, q)
+        else:
+            out = await self._place_live(asset, symbol, side, order_type, qty, px, last, source)
+        out["quote"] = q
+        out["price_basis"] = price_basis
+        return out
 
-    def _place_paper(self, symbol, side, order_type, qty, px, last, source) -> dict:
+    def _place_paper(self, symbol, side, order_type, qty, px, last, source, q=None) -> dict:
         oid = "dry-" + uuid.uuid4().hex[:10]
         self.store.insert_order(id=oid, mode="dry", symbol=symbol, side=side, type=order_type,
                                 price=fmt(px) if px is not None else None, qty=fmt(qty), status="active",
@@ -317,7 +371,12 @@ class Engine:
         if order_type == "market":
             self._paper_fill(oid, last, "taker")
         else:
-            marketable = (side == "buy" and px >= last) or (side == "sell" and px <= last)
+            if q and side == "buy" and q.get("ask"):
+                marketable = px >= q["ask"]
+            elif q and side == "sell" and q.get("bid"):
+                marketable = px <= q["bid"]
+            else:
+                marketable = (side == "buy" and px >= last) or (side == "sell" and px <= last)
             if marketable:
                 self._paper_fill(oid, px, "taker")
         return self._norm_local(self.store.get_order(oid))

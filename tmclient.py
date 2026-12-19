@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from decimal import Decimal
 from typing import Any
@@ -12,6 +13,8 @@ import httpx
 from tmauth import USER_AGENT, TrueMarketsAuth
 
 BASE_URL = "https://api.truemarkets.co"
+
+log = logging.getLogger("truemarket.client")
 
 ARENA_SYMBOLS = ["NVDAC", "TSLAC", "AAPLC", "MSFTC", "AMZNC", "GOOGLC", "METAC", "PLTRC", "MSTRC", "MUC",
                  "SNDKC", "SPCXC", "ANTC", "AMDC", "HOODC", "SPY", "QQQ", "MSTR", "TSLA", "NVDA"]
@@ -37,10 +40,88 @@ class TrueMarketsClient:
         self._catalog: list[dict] | None = None
         self._catalog_at = 0.0
         self._price_cache: dict[str, tuple[float, dict]] = {}
+        # Latest CeFi top-of-book per symbol (e.g. "TSLAC"), from the public BBO stream.
+        self._bbo: dict[str, dict] = {}
+        self._bbo_task: asyncio.Task | None = None
+        self._bbo_seen = asyncio.Event()
         self._lock = asyncio.Lock()
 
     async def close(self) -> None:
+        if self._bbo_task is not None:
+            self._bbo_task.cancel()
+            try:
+                await self._bbo_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         await self.http.aclose()
+
+    # ---------- live CeFi top of book (public BBO stream) ----------
+    def start_bbo_stream(self) -> None:
+        if self._bbo_task is None or self._bbo_task.done():
+            self._bbo_task = asyncio.create_task(self._bbo_loop(), name="tm-bbo-stream")
+
+    async def _bbo_loop(self) -> None:
+        url = self.base_url + "/v1/defi/market/stream/bbo"
+        while True:
+            try:
+                timeout = httpx.Timeout(connect=10, read=90, write=10, pool=10)
+                async with self.http.stream("GET", url, headers={"Accept": "text/event-stream"},
+                                            timeout=timeout) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if line.startswith("data:"):
+                            self._ingest_bbo(line[5:].strip())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("BBO stream disconnected (%s); reconnecting", type(exc).__name__)
+            await asyncio.sleep(2)
+
+    def _ingest_bbo(self, payload: str) -> None:
+        try:
+            x = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        if x.get("source") != "cefi":
+            return
+        sym = str(x.get("symbol", "")).upper().split("-")[0]
+        if not sym:
+            return
+
+        def dec(v):
+            try:
+                d = Decimal(str(v))
+                return d if d > 0 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        self._bbo[sym] = {
+            "bid": dec(x.get("bid")),
+            "ask": dec(x.get("ask")),
+            "last_trade": dec(x.get("last_trade_price")),
+            "received_at": time.time(),
+            "event_timestamp": x.get("event_timestamp"),
+        }
+        self._bbo_seen.set()
+        self._bbo_seen = asyncio.Event()
+
+    async def book(self, symbol: str, max_age: float = 180, wait: float = 15) -> dict | None:
+        """Latest CeFi best bid/ask for symbol, or None if the stream has nothing recent."""
+        symbol = symbol.upper()
+        self.start_bbo_stream()
+        deadline = time.time() + wait
+        while True:
+            q = self._bbo.get(symbol)
+            if q and time.time() - q["received_at"] <= max_age and (q["bid"] or q["ask"]):
+                return dict(q)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            ev = self._bbo_seen
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return None
 
     @property
     def has_key(self) -> bool:

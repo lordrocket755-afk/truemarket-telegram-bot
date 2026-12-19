@@ -145,6 +145,15 @@ def order_result(o: dict, engine: Engine) -> str:
              f"Qty {fmt(o['qty'])}" + (f" · price {fmt(o['price'])}" if o["price"] else "")
              + (f" · avg fill {fmt(o['avg_price'])}" if o["avg_price"] else ""),
              f"Value ≈ {usd(val)}"]
+    q = o.get("quote")
+    if q:
+        def f(v):
+            return fmt(v) if v else "-"
+        lines.append(f"Live book: bid {f(q.get('bid'))} · ask {f(q.get('ask'))} · mid {f(q.get('mid'))}")
+        basis = o.get("price_basis")
+        if o.get("price") and basis and basis != "market":
+            label = "your price" if basis == "explicit" else basis
+            lines.append(f"Limit price {fmt(o['price'])} ({label})")
     if o["status"] == "active":
         lines.append("Resting on the book. /orders to track, /cancel " + esc(o["id"]) + " to cancel.")
     return "\n".join(lines)
@@ -726,6 +735,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                      av.get("country"), av.get("allowed_asset_classes"))
         except Exception as exc:  # noqa: BLE001
             log.warning("availability check failed: %s", type(exc).__name__)
+        engine.client.start_bbo_stream()
         log.info("bot ready in %s mode", engine.mode)
 
     app.post_init = post_init
