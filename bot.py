@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from decimal import Decimal
 
@@ -494,8 +495,9 @@ async def reply(update: Update, text: str, kb=None):
         try:
             await update.callback_query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
             return
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if "not modified" in str(exc).lower():
+                return
     await target.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
@@ -735,10 +737,27 @@ async def cmd_setlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- callbacks ----------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    data0 = q.data or ""
+    try:
+        if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")):
+            await q.answer("⏳ Placing order…")
+        else:
+            await q.answer()
+    except Exception:  # noqa: BLE001
+        pass
     if not await guard(update, context):
-        await q.answer("Not authorized", show_alert=False)
         return
-    await q.answer()
+    # Double-tap protection: ignore an identical trade tap repeated within 3 seconds.
+    if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")) and update.effective_user:
+        taps = context.application.bot_data.setdefault("recent_taps", {})
+        key = (update.effective_user.id, data0)
+        now = time.monotonic()
+        if now - taps.get(key, 0.0) < 3.0:
+            log.info("ignored double tap %s", data0)
+            return
+        taps[key] = now
+        for k in [k for k, t in taps.items() if now - t > 30]:
+            taps.pop(k, None)
     engine = E(context)
     if update.effective_chat:
         context.application.bot_data["store"].set_setting("notify_chat_id", str(update.effective_chat.id))

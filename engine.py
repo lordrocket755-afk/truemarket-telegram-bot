@@ -87,6 +87,9 @@ class Engine:
         self.fill_timeout = fill_timeout
         self.poll_interval = poll_interval
         self.notify: Notify | None = None
+        self._sync_at = 0.0
+        self._sync_ok = False
+        self._sync_lock = asyncio.Lock()
         self.jobs: dict[str, AutoJob] = {}
         self.kill_switch = False
         self._paper_lock = asyncio.Lock()
@@ -154,8 +157,9 @@ class Engine:
     async def quote(self, symbol: str) -> dict:
         """Fresh market snapshot for pricing.
 
-        Prefers the live CeFi order book top (best bid / best ask). The REST candle price
-        (/v1/defi/market/prices) can lag the book, so it is only a fallback reference.
+        Uses the live CeFi order book top (best bid / best ask) kept in memory by the EBBO
+        websocket. The REST candle price (/v1/defi/market/prices) can lag the book, so it is
+        only fetched as a fallback reference when the book has no quote.
         """
         symbol = symbol.upper().lstrip("$")
         book = None
@@ -163,24 +167,24 @@ class Engine:
             book = await self.client.book(symbol)
         except Exception:  # noqa: BLE001
             log.exception("order book lookup failed for %s", symbol)
-        candle = None
-        try:
-            candle = await self.live_price(symbol)
-        except Exception:  # noqa: BLE001
-            pass
         bid = book.get("bid") if book else None
         ask = book.get("ask") if book else None
+        candle = None
         if bid and ask:
             ref = (bid + ask) / 2
             source = "book"
         elif bid or ask:
             ref = bid or ask
             source = "book"
-        elif candle:
+        else:
+            try:
+                candle = await self.live_price(symbol)
+            except Exception:  # noqa: BLE001
+                candle = None
+            if not candle:
+                raise TradeError(f"No live price available for {symbol} right now.")
             ref = candle
             source = "candle"
-        else:
-            raise TradeError(f"No live price available for {symbol} right now.")
         return {"bid": bid, "ask": ask, "mid": ref, "last_trade": book.get("last_trade") if book else None,
                 "candle": candle, "source": source}
 
@@ -235,7 +239,7 @@ class Engine:
         return total
 
     # ---------------- live fill sync ----------------
-    async def sync_live_fills(self) -> bool:
+    async def sync_live_fills(self, max_age: float = 0.0) -> bool:
         """Mirror True Markets' executed CeFi orders into local SQLite (live mode).
 
         Render's disk is wiped on every deploy and orders that rested before filling were
@@ -243,6 +247,17 @@ class Engine:
         """
         if self.is_dry or not self.client.has_key:
             return False
+        if max_age > 0 and self._sync_ok and time.time() - self._sync_at < max_age:
+            return True
+        async with self._sync_lock:
+            if max_age > 0 and self._sync_ok and time.time() - self._sync_at < max_age:
+                return True
+            ok = await self._sync_live_fills_now()
+            self._sync_at = time.time()
+            self._sync_ok = ok
+            return ok
+
+    async def _sync_live_fills_now(self) -> bool:
         try:
             remote = await self.client.list_all_orders(venue="cefi")
         except Exception as exc:  # noqa: BLE001
@@ -329,7 +344,7 @@ class Engine:
         if notional > lim["max_order"]:
             raise TradeError(f"Order value {usd(notional)} exceeds max order {usd(lim['max_order'])} (see /limits).")
         if not self.is_dry:
-            await self.sync_live_fills()
+            await self.sync_live_fills(max_age=20)
         vol = self.daily_volume()
         if vol + notional > lim["max_vol"]:
             raise TradeError(f"Daily volume cap reached: {usd(vol)} traded today + {usd(notional)} > {usd(lim['max_vol'])}.")
@@ -367,12 +382,26 @@ class Engine:
                     source: str = "manual", closing: bool = False) -> dict:
         """Place an order. Returns normalized dict."""
         symbol = symbol.upper().lstrip("$")
-        asset = await self.arena_asset(symbol)
+        # Warm the independent lookups concurrently (catalog, live book, balances, fill history)
+        # so pricing + safety checks don't add sequential network round-trips.
+        warm = [asyncio.ensure_future(self.quote(symbol))]
+
+        if not self.is_dry:
+            warm.append(asyncio.ensure_future(self.available(symbol, side)))
+            warm.append(asyncio.ensure_future(self.sync_live_fills(max_age=20)))
+        for t in warm:
+            t.add_done_callback(lambda f: f.cancelled() or f.exception())
+        try:
+            asset = await self.arena_asset(symbol)
+        except Exception:
+            for t in warm:
+                t.cancel()
+            raise
         if not asset.get("tradeable", False) and side == "buy":
             raise TradeError(f"{symbol} is not tradeable on the True Markets order book right now.")
         if order_type == "limit" and "limit" not in (asset.get("order_types") or ["limit"]):
             raise TradeError(f"{symbol} does not support limit orders right now.")
-        q = await self.quote(symbol)
+        q = await warm[0]
         last = q["mid"]
         price_basis = "explicit"
         if order_type == "limit":
@@ -410,11 +439,11 @@ class Engine:
         await self.check_safety(notional, symbol, "manual" if closing else source)
 
         if side == "buy":
-            avail = await self.available(symbol, "buy")
+            avail = await (warm[1] if len(warm) > 1 else self.available(symbol, "buy"))
             if avail < notional:
                 raise TradeError(f"Insufficient USDC: need {usd(notional)}, available {usd(avail)}.")
         else:
-            avail = await self.available(symbol, "sell")
+            avail = await (warm[1] if len(warm) > 1 else self.available(symbol, "sell"))
             if avail < qty:
                 raise TradeError(f"Insufficient {symbol}: need {fmt(qty)}, available {fmt(max(avail, D(0)))}.")
 

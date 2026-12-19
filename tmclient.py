@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
+import websockets
 
 from tmauth import USER_AGENT, TrueMarketsAuth
 
@@ -44,6 +45,7 @@ class TrueMarketsClient:
         self._bbo: dict[str, dict] = {}
         self._bbo_task: asyncio.Task | None = None
         self._bbo_seen = asyncio.Event()
+        self._bbo_connected = False
         self._lock = asyncio.Lock()
 
     async def close(self) -> None:
@@ -55,29 +57,89 @@ class TrueMarketsClient:
                 pass
         await self.http.aclose()
 
-    # ---------- live CeFi top of book (public BBO stream) ----------
+    # ---------- live CeFi top of book (public CeFi EBBO websocket) ----------
     def start_bbo_stream(self) -> None:
         if self._bbo_task is None or self._bbo_task.done():
-            self._bbo_task = asyncio.create_task(self._bbo_loop(), name="tm-bbo-stream")
+            self._bbo_task = asyncio.create_task(self._bbo_loop(), name="tm-ebbo-stream")
 
     async def _bbo_loop(self) -> None:
-        url = self.base_url + "/v1/defi/market/stream/bbo"
+        """Keep best bid/ask for all 20 Arena books in memory via the public CeFi EBBO websocket.
+
+        The websocket sends a full snapshot for every subscribed book right after subscribing
+        (about 100 ms), then pushes updates. The older SSE /stream/bbo feed only emitted a few
+        CeFi symbols occasionally, so books were usually missing and lookups stalled.
+        """
+        url = self.base_url.replace("https://", "wss://").replace("http://", "ws://") + "/v1/cefi/market"
+        items = [f"{s}-USDC" for s in ARENA_SYMBOLS]
+        backoff = 1.0
         while True:
             try:
-                timeout = httpx.Timeout(connect=10, read=90, write=10, pool=10)
-                async with self.http.stream("GET", url, headers={"Accept": "text/event-stream"},
-                                            timeout=timeout) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if line.startswith("data:"):
-                            self._ingest_bbo(line[5:].strip())
+                async with websockets.connect(url, open_timeout=10, ping_interval=20, ping_timeout=20,
+                                              close_timeout=5, max_size=4_000_000) as ws:
+                    await ws.send(json.dumps({"type": "SUBSCRIBE_NO_AUTH", "channels": ["EBBO", "HEARTBEAT"],
+                                              "item_names": items, "timestamp": str(int(time.time()))}))
+                    log.info("CeFi EBBO websocket connected (%d books)", len(items))
+                    backoff = 1.0
+                    last_msg = time.time()
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                        except asyncio.TimeoutError:
+                            if time.time() - last_msg > 45:
+                                pong = await ws.ping()
+                                await asyncio.wait_for(pong, timeout=10)
+                                last_msg = time.time()
+                            continue
+                        last_msg = time.time()
+                        self._ingest_ebbo(raw)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                log.warning("BBO stream disconnected (%s); reconnecting", type(exc).__name__)
-            await asyncio.sleep(2)
+                log.warning("CeFi EBBO websocket disconnected (%s: %s); reconnecting in %.0fs",
+                            type(exc).__name__, str(exc)[:120], backoff)
+            self._bbo_connected = False
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 15.0)
+
+    def _ingest_ebbo(self, raw) -> None:
+        try:
+            x = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(x, dict):
+            return
+        if x.get("channel") == "WEBSOCKET":
+            if x.get("status") == "ERROR":
+                log.warning("CeFi EBBO subscription error: %s", str(x.get("message"))[:200])
+            return
+        if x.get("channel") != "EBBO" or x.get("update") not in ("SNAPSHOT", "UPDATE"):
+            return
+        d = x.get("data") or {}
+        sym = str(d.get("symbol", "")).upper().split("-")[0]
+        if not sym:
+            return
+
+        def dec(v):
+            try:
+                dd = Decimal(str(v))
+                return dd if dd > 0 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        info = d.get("info") or {}
+        self._bbo[sym] = {
+            "bid": dec((info.get("best_bid") or {}).get("price")),
+            "ask": dec((info.get("best_ask") or {}).get("price")),
+            "last_trade": dec((info.get("last_trade") or {}).get("price")),
+            "received_at": time.time(),
+            "event_timestamp": info.get("last_update"),
+        }
+        self._bbo_connected = True
+        ev, self._bbo_seen = self._bbo_seen, asyncio.Event()
+        ev.set()
 
     def _ingest_bbo(self, payload: str) -> None:
+        """Backwards-compatible ingest for SSE-style BBO payloads."""
         try:
             x = json.loads(payload)
         except json.JSONDecodeError:
@@ -95,33 +157,38 @@ class TrueMarketsClient:
             except Exception:  # noqa: BLE001
                 return None
 
-        self._bbo[sym] = {
-            "bid": dec(x.get("bid")),
-            "ask": dec(x.get("ask")),
-            "last_trade": dec(x.get("last_trade_price")),
-            "received_at": time.time(),
-            "event_timestamp": x.get("event_timestamp"),
-        }
-        self._bbo_seen.set()
-        self._bbo_seen = asyncio.Event()
+        self._bbo[sym] = {"bid": dec(x.get("bid")), "ask": dec(x.get("ask")),
+                          "last_trade": dec(x.get("last_trade_price")), "received_at": time.time(),
+                          "event_timestamp": x.get("event_timestamp")}
+        ev, self._bbo_seen = self._bbo_seen, asyncio.Event()
+        ev.set()
 
-    async def book(self, symbol: str, max_age: float = 180, wait: float = 15) -> dict | None:
-        """Latest CeFi best bid/ask for symbol, or None if the stream has nothing recent."""
+    async def book(self, symbol: str, max_age: float = 180, wait: float = 2.0) -> dict | None:
+        """Latest CeFi best bid/ask for symbol from memory, or None if unavailable within wait seconds.
+
+        A cached book stays valid while the websocket is connected, even if the book has been
+        quiet for a while (quiet books simply send no updates).
+        """
         symbol = symbol.upper()
         self.start_bbo_stream()
         deadline = time.time() + wait
         while True:
             q = self._bbo.get(symbol)
-            if q and time.time() - q["received_at"] <= max_age and (q["bid"] or q["ask"]):
-                return dict(q)
+            if q:
+                if not (q["bid"] or q["ask"]):
+                    return None  # exchange snapshot says the book is empty
+                fresh = time.time() - q["received_at"] <= max_age
+                if fresh or getattr(self, "_bbo_connected", False):
+                    return dict(q)
             remaining = deadline - time.time()
             if remaining <= 0:
-                return None
+                return dict(q) if q and (q["bid"] or q["ask"]) else None
             ev = self._bbo_seen
             try:
                 await asyncio.wait_for(ev.wait(), timeout=remaining)
             except asyncio.TimeoutError:
-                return None
+                q = self._bbo.get(symbol)
+                return dict(q) if q and (q["bid"] or q["ask"]) else None
 
     @property
     def has_key(self) -> bool:
