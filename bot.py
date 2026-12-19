@@ -306,6 +306,9 @@ async def stats_text(engine: Engine) -> str:
 
 
 async def volume_text(engine: Engine) -> str:
+    synced = True
+    if not engine.is_dry:
+        synced = await engine.sync_live_fills()
     import datetime
     today_start = datetime.datetime.now(datetime.timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0
@@ -356,6 +359,9 @@ async def volume_text(engine: Engine) -> str:
         f"<b>Today (UTC):</b> {usd(cur['today'])} / {usd(lim['max_vol'])} cap",
         f"<b>Est. Arena points:</b> {cur['pts']:,.1f}",
     ]
+    if not engine.is_dry:
+        lines.append("<i>From your True Markets CeFi order history (all filled orders on this account).</i>" if synced
+                     else "<i>⚠️ Couldn't reach True Markets order history; showing this bot's locally recorded fills only.</i>")
     if cur["by_sym"]:
         lines.append("\n<b>By token:</b>")
         for sym, (vol, cnt) in sorted(cur["by_sym"].items(), key=lambda kv: kv[1][0], reverse=True)[:8]:

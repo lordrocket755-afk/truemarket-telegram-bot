@@ -246,6 +246,23 @@ class TrueMarketsClient:
         data = await self._request("GET", "/v1/gateway/orders", auth=True, params=params)
         return data.get("data", []) if isinstance(data, dict) else []
 
+    async def list_all_orders(self, venue: str = "cefi", max_pages: int = 50) -> list[dict]:
+        """All orders (any status) with execution data, following next_cursor pagination."""
+        out: list[dict] = []
+        cursor = None
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"venue": venue, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            data = await self._request("GET", "/v1/gateway/orders", auth=True, params=params)
+            if not isinstance(data, dict):
+                break
+            out.extend(data.get("data") or [])
+            cursor = data.get("next_cursor") or (data.get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                break
+        return out
+
     async def cancel_order(self, order_id: str) -> dict:
         return await self._request("POST", f"/v1/gateway/orders/{order_id}/cancel", auth=True, json_body={})
 

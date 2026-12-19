@@ -94,6 +94,11 @@ class Store:
             self.conn.execute(f"UPDATE orders SET {sets} WHERE id=?", (*fields.values(), order_id))
             self.conn.commit()
 
+    def set_updated_at(self, order_id: str, ts: float) -> None:
+        with self._lock:
+            self.conn.execute("UPDATE orders SET updated_at=? WHERE id=?", (ts, order_id))
+            self.conn.commit()
+
     def get_order(self, order_id: str) -> dict | None:
         with self._lock:
             row = self.conn.execute("SELECT * FROM orders WHERE id=? OR id LIKE ?", (order_id, order_id + "%")).fetchall()

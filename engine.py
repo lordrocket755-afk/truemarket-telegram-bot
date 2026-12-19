@@ -42,6 +42,15 @@ def usd(x) -> str:
     return f"${D(x):,.2f}"
 
 
+def _parse_ts(value) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def day_start_utc() -> float:
     now = datetime.now(timezone.utc)
     return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
@@ -225,6 +234,62 @@ class Engine:
                 total += D(str(b.get("available") or 0))
         return total
 
+    # ---------------- live fill sync ----------------
+    async def sync_live_fills(self) -> bool:
+        """Mirror True Markets' executed CeFi orders into local SQLite (live mode).
+
+        Render's disk is wiped on every deploy and orders that rested before filling were
+        never re-read, so local rows alone under-count volume. Returns True if synced.
+        """
+        if self.is_dry or not self.client.has_key:
+            return False
+        try:
+            remote = await self.client.list_all_orders(venue="cefi")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("live fill sync failed: %s", exc)
+            return False
+        for d in remote:
+            oid = d.get("order_id") or d.get("id")
+            if not oid:
+                continue
+            try:
+                filled = D(str(d.get("executed_qty") or 0))
+            except Exception:  # noqa: BLE001
+                continue
+            status = d.get("status") or "pending"
+            local = self.store.get_order(oid)
+            if local is None:
+                if filled <= 0:
+                    continue
+                self.store.insert_order(id=oid, mode="live",
+                                        symbol=str(d.get("asset_symbol") or "?").upper(),
+                                        side=d.get("side", "?"), type=d.get("type", "limit"),
+                                        price=d.get("price"), qty=str(d.get("qty") or filled),
+                                        status=status, source="exchange")
+                local = self.store.get_order(oid)
+            fields: dict = {"status": status if status != "initialized" else "pending",
+                            "filled_qty": fmt(filled)}
+            avg = d.get("executed_vwap")
+            if avg not in (None, "", "0", 0) and D(str(avg)) > 0:
+                fields["avg_price"] = str(avg)
+            if d.get("fee") not in (None, ""):
+                fields["fee"] = str(d.get("fee"))
+            if status == "active" and local.get("type") == "limit":
+                fields["note"] = "rested"
+            if filled > 0 and not local.get("liquidity"):
+                fields["liquidity"] = "maker" if (local.get("type") == "limit" and
+                                                   (local.get("note") == "rested" or fields.get("note") == "rested")) else "taker"
+            if filled > 0:
+                px = D(str(fields.get("avg_price") or local.get("avg_price") or local.get("price") or 0))
+                liq = fields.get("liquidity") or local.get("liquidity") or "taker"
+                fields["points"] = fmt(arena_points(local.get("symbol", ""), filled * px, liq))
+            ts = _parse_ts(d.get("updated_at"))
+            self.store.update_order(oid, **fields)
+            if ts is not None and filled > 0:
+                # Keep the exchange fill time so "today" uses the real execution day.
+                self.store.set_updated_at(oid, ts)
+        return True
+
     # ---------------- safety ----------------
     def daily_volume(self) -> Decimal:
         start = day_start_utc()
@@ -263,6 +328,8 @@ class Engine:
             raise TradeError("Kill switch is active. Send /auto start again to re-arm.")
         if notional > lim["max_order"]:
             raise TradeError(f"Order value {usd(notional)} exceeds max order {usd(lim['max_order'])} (see /limits).")
+        if not self.is_dry:
+            await self.sync_live_fills()
         vol = self.daily_volume()
         if vol + notional > lim["max_vol"]:
             raise TradeError(f"Daily volume cap reached: {usd(vol)} traded today + {usd(notional)} > {usd(lim['max_vol'])}.")
@@ -535,6 +602,8 @@ class Engine:
 
     # ---------------- stats ----------------
     async def stats(self) -> dict:
+        if not self.is_dry:
+            await self.sync_live_fills()
         vol = D(0)
         pts = D(0)
         maker_vol = D(0)
