@@ -146,6 +146,16 @@ class Store:
             self.conn.commit()
             return cur.rowcount > 0
 
+    def delete_user_keys_except(self, owner_id: int | str | None) -> int:
+        """Delete saved per-user API keys for everyone except owner_id (all of them if owner_id is None)."""
+        with self._lock:
+            if owner_id is None:
+                cur = self.conn.execute("DELETE FROM users")
+            else:
+                cur = self.conn.execute("DELETE FROM users WHERE user_id != ?", (str(owner_id),))
+            self.conn.commit()
+            return cur.rowcount
+
     # orders
     def insert_order(self, **o) -> None:
         now = time.time()

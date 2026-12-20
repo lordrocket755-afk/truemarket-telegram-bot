@@ -59,7 +59,8 @@ def allowed_ids_from_env() -> set[int]:
 
 
 def is_public_mode() -> bool:
-    return env_bool("PUBLIC_MODE", True)
+    # Private by default: only PUBLIC_MODE=1/true/yes/on opens the bot to other users.
+    return env_bool("PUBLIC_MODE", False)
 
 
 def owner_user_id(store: Store) -> int | None:
@@ -107,6 +108,13 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         if chat_type != "private":
             return False
         return True
+    # Private mode: strictly the owner only (every command, button and key upload goes through here).
+    oid = owner_user_id(store)
+    if oid is not None:
+        if user.id == oid:
+            return True
+        log.warning("ignored unauthorized user %s", user.id)
+        return False
     if is_authorized(store, user.id):
         return True
     log.warning("ignored unauthorized user %s", user.id)
@@ -1284,6 +1292,14 @@ def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:
         log.error("True Markets API key could not be loaded: %s", exc)
     client = TrueMarketsClient(auth, os.environ.get("TRUEMARKET_BASE_URL", "https://api.truemarkets.co"))
     oid = owner_user_id(store)
+    if not is_public_mode():
+        # Private mode: purge every API key other users connected while the bot was public.
+        try:
+            purged = store.delete_user_keys_except(oid)
+            if purged:
+                log.info("private mode: removed %d saved API key(s) from other users", purged)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("private mode key purge failed: %s", type(exc).__name__)
     owner_store = store.for_user(oid) if oid is not None else store
     engine = Engine(client, owner_store, dry_run_default=env_bool("DRY_RUN", True),
                     fill_timeout=float(os.environ.get("FILL_TIMEOUT_SEC", "30")),
